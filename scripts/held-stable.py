@@ -31,6 +31,25 @@ def require(value, message):
         raise ValueError(message)
 
 
+def version_of(tag):
+    match = TAG.fullmatch(tag) if type(tag) is str else None
+    require(match, f'unparseable stable tag {tag!r}')
+    return tuple(int(part) for part in match.groups())
+
+
+def require_newer_than_latest(repo, tag):
+    """The update channel only moves forward: refuse a tag that is not newer than Latest."""
+    try:
+        latest = api(repo, 'releases/latest', timeout=20)
+    except subprocess.CalledProcessError as error:
+        if b'HTTP 404' in (error.stderr or b''):
+            return  # no stable release yet
+        raise
+    current = latest.get('tag_name')
+    require(version_of(tag) > version_of(current),
+            f'{tag} is not newer than the published Latest {current}')
+
+
 def own_repo(value):
     return type(value) is str and OWN_REPO.fullmatch(value) is not None
 
@@ -302,6 +321,7 @@ def main():
             for name, variable in native:
                 require(os.environ.get(variable) == receipt['assets'][name]['sha256'],
                         'native trust hash missing/mismatched')
+            require_newer_than_latest(args.repo, args.tag)
             result = api(args.repo, f'releases/{args.release_id}', '-X', 'PATCH',
                          '-f', f'tag_name={args.tag}', '-F', 'draft=false', '-F', 'prerelease=false', '-f', 'make_latest=true')
             require(result.get('id') == args.release_id and result.get('tag_name') == args.tag and
