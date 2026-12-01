@@ -186,16 +186,19 @@ class PromotionWriteBoundary(unittest.TestCase):
         published=dict(case.release,draft=False)
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
               '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
-        calls=[]
+        calls=[]; older=dict(published,id=19,tag_name='v0.6.10')
         def api(repo, route, *extra, **kwargs):
-            calls.append((route,extra)); return published
+            patched=any('PATCH' in e for _,e in calls)
+            calls.append((route,extra))
+            return older if route=='releases/latest' and not patched else published
         with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.dict('os.environ',MAC_NATIVE):
             self.assertEqual(held.main(),0)
-        self.assertEqual(len(calls),3)
-        self.assertEqual(calls[0][0],'releases/20')
-        self.assertIn('PATCH',calls[0][1]); self.assertIn('draft=false',calls[0][1])
-        self.assertEqual(calls[1],('releases/20',()))
-        self.assertEqual(calls[2],('releases/latest',()))
+        self.assertEqual(len(calls),4)
+        self.assertEqual(calls[0],('releases/latest',()))
+        self.assertEqual(calls[1][0],'releases/20')
+        self.assertIn('PATCH',calls[1][1]); self.assertIn('draft=false',calls[1][1])
+        self.assertEqual(calls[2],('releases/20',()))
+        self.assertEqual(calls[3],('releases/latest',()))
         self.assertFalse(any('/assets' in route for route,_ in calls))
 
     def test_old_or_wrong_tag_latest_never_repatches_or_reports_success(self):
@@ -206,15 +209,18 @@ class PromotionWriteBoundary(unittest.TestCase):
         for latest in (dict(published,id=19),dict(published,tag_name='v0.6.10'),
                        dict(published,draft=True),dict(published,assets=[])):
             with self.subTest(latest=latest.get('tag_name')):
-                calls=[]; output=io.StringIO()
+                calls=[]; output=io.StringIO(); older=dict(published,id=19,tag_name='v0.6.10')
                 def api(repo, route, *extra, **kwargs):
+                    patched=any('PATCH' in e for _,e,_ in calls)
                     calls.append((route,extra,kwargs))
-                    return latest if route=='releases/latest' else published
+                    if route=='releases/latest':
+                        return latest if patched else older
+                    return published
                 with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep') as sleep, patch.dict('os.environ',MAC_NATIVE), contextlib.redirect_stdout(output):
                     with self.assertRaisesRegex(ValueError,'did not converge'): held.main()
                 self.assertEqual(sum('PATCH' in extra for _,extra,_ in calls),1)
                 reads=[call for call in calls if call[0]=='releases/latest']
-                self.assertEqual(len(reads),5); self.assertTrue(all(call[2]=={'timeout':20} for call in reads))
+                self.assertEqual(len(reads),6); self.assertTrue(all(call[2]=={'timeout':20} for call in reads))
                 self.assertEqual(sleep.call_count,4); self.assertEqual(output.getvalue(),'')
                 self.assertFalse(any('/assets' in route for route,_,_ in calls))
 
@@ -254,6 +260,51 @@ class PromotionWriteBoundary(unittest.TestCase):
         with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api') as api, patch.dict('os.environ',{},clear=True):
             with self.assertRaises(ValueError): held.main()
             api.assert_not_called()
+
+    def _publish_with_latest(self, latest):
+        case=HeldStableTests(); case.setUp(); published=dict(case.release,draft=False)
+        args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+        calls=[]
+        def api(repo, route, *extra, **kwargs):
+            patched=any('PATCH' in e for _,e in calls)
+            calls.append((route,extra))
+            if route=='releases/latest' and not patched:
+                if isinstance(latest, BaseException): raise latest
+                return latest
+            return published
+        with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep'), patch.dict('os.environ',MAC_NATIVE):
+            try:
+                held.main(); error=None
+            except (ValueError, subprocess.SubprocessError) as caught:
+                error=caught
+        return error, sum('PATCH' in extra for _,extra in calls)
+
+    def test_publish_never_moves_latest_backwards_or_sideways(self):
+        base=dict(id=19,draft=False,prerelease=False)
+        for tag in ('v0.6.11','v0.6.12','v0.7.0','v1.0.0','v0.6.11-rc.1','',None):
+            with self.subTest(latest=tag):
+                error, patches = self._publish_with_latest(dict(base,tag_name=tag))
+                self.assertIsNotNone(error); self.assertEqual(patches,0)
+        error, _ = self._publish_with_latest(dict(base,tag_name='v0.6.12'))
+        self.assertRegex(str(error),'not newer than the published Latest v0.6.12')
+
+    def test_publish_moves_forward_from_older_latest(self):
+        for tag in ('v0.6.10','v0.5.99','v0.0.1'):
+            with self.subTest(latest=tag):
+                error, patches = self._publish_with_latest(dict(id=19,draft=False,prerelease=False,tag_name=tag))
+                self.assertIsNone(error); self.assertEqual(patches,1)
+
+    def test_first_stable_without_latest_may_publish(self):
+        missing=subprocess.CalledProcessError(1,'gh',stderr=b'gh: Not Found (HTTP 404)')
+        error, patches = self._publish_with_latest(missing)
+        self.assertIsNone(error); self.assertEqual(patches,1)
+
+    def test_unreadable_latest_refuses_before_patch(self):
+        for failure in (subprocess.CalledProcessError(1,'gh',stderr=b'HTTP 502'), subprocess.TimeoutExpired('gh',20)):
+            with self.subTest(failure=type(failure).__name__):
+                error, patches = self._publish_with_latest(failure)
+                self.assertIsNotNone(error); self.assertEqual(patches,0)
 
 
 OLD, NEW = 'subunit-ai/echo-releases', 'Subunit-UG/echo-releases'
