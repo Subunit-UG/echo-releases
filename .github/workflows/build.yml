@@ -138,23 +138,31 @@ jobs:
           REF: ${{ steps.pick.outputs.ref }}
         run: |
           set -euo pipefail
-          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "commit=$REF" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           mkdir -p ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
           chmod 600 ~/.ssh/echo_ci
+          trap 'rm -f ~/.ssh/echo_ci' EXIT
           export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o StrictHostKeyChecking=accept-new"
-          refs=$(git ls-remote "git@github.com:$SOURCE_REPO.git" \
-            "refs/tags/$REF" "refs/tags/$REF^{}" 2>/dev/null) \
-            || { echo "::error::private source resolution failed"; exit 1; }
-          rm -f ~/.ssh/echo_ci
-          direct=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$REF" '$2 == ref { print $1 }')
-          peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$REF^{}" '$2 == ref { print $1 }')
-          commit="${peeled:-$direct}"
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::source tag $REF did not resolve to one commit"; exit 1; }
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            commit="$REF"
+          else
+            refs=$(git ls-remote "git@github.com:$SOURCE_REPO.git" \
+              "refs/tags/$REF" "refs/tags/$REF^{}" 2>/dev/null) \
+              || { echo "::error::private source resolution failed"; exit 1; }
+            direct=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$REF" '$2 == ref { print $1 }')
+            peeled=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$REF^{}" '$2 == ref { print $1 }')
+            commit="${peeled:-$direct}"
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] \
+              || { echo "::error::source tag $REF did not resolve to one commit"; exit 1; }
+          fi
+          # Every release must be part of the source main line (commits only, no files).
+          source_git=$(mktemp -d)
+          git -C "$source_git" init -q
+          git -C "$source_git" fetch -q --filter=tree:0 "git@github.com:$SOURCE_REPO.git" \
+            "+refs/heads/main:refs/remotes/source/main" 2>/dev/null \
+            || { echo "::error::source main line could not be fetched"; exit 1; }
+          bash scripts/require-source-on-main.sh "$source_git" "$commit" refs/remotes/source/main
+          rm -rf "$source_git"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
   # Genau EINEN kanonischen Draft reservieren, BEVOR die Plattform-Matrix
