@@ -27,6 +27,7 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 PLATFORM_TRUST_DOC = (ROOT / "docs/PLATFORM-TRUST.md").read_text(encoding="utf-8")
 SIGNING_DOC = (ROOT / "docs/SIGNING.md").read_text(encoding="utf-8")
 POLICY = ROOT / "scripts" / "release_policy.sh"
+ON_MAIN = ROOT / "scripts" / "require-source-on-main.sh"
 MACOS_VERIFIER = ROOT / "scripts" / "verify-platform-macos.sh"
 MACOS_ARCHIVE_VALIDATOR = ROOT / "scripts" / "validate-macos-app-archive.py"
 WINDOWS_VERIFIER = ROOT / "scripts" / "verify-platform-windows.ps1"
@@ -263,6 +264,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
     def test_release_gate_changes_always_trigger_contract_ci(self) -> None:
         for path in (
             "scripts/release_policy.sh",
+            "scripts/require-source-on-main.sh",
             "scripts/release-assets.sh",
             "scripts/verify-updater-signatures.py",
             "scripts/upload-release-asset.py",
@@ -790,9 +792,89 @@ class ReleasePolicyContract(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
 
 
+def source_step(workflow: str) -> str:
+    match = re.search(r"(?ms)^      - id: source\n.*?(?=^      - |^  [A-Za-z0-9_-]+:\n)", workflow)
+    if match is None:
+        raise AssertionError("source step missing")
+    return match.group(0)
+
+
+class SourceOnMainContract(unittest.TestCase):
+    """A release may only be built from a commit that is part of the source main line."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        repo = pathlib.Path(cls.tmp.name) / "source"
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                                  text=True, env=env).stdout.strip()
+
+        repo.mkdir()
+        git("init", "-q", "-b", "main")
+        git("commit", "-q", "--allow-empty", "-m", "base")
+        cls.base = git("rev-parse", "HEAD")
+        git("commit", "-q", "--allow-empty", "-m", "release on main")
+        cls.on_main = git("rev-parse", "HEAD")
+        git("switch", "-q", "-c", "side", cls.base)
+        git("commit", "-q", "--allow-empty", "-m", "release on a side line")
+        cls.side = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        git("update-ref", "refs/remotes/source/main", cls.on_main)
+        cls.repo = repo
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def check(self, commit: str, ref: str = "refs/remotes/source/main") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", str(ON_MAIN), str(self.repo), commit, ref],
+                              cwd=ROOT, check=False, capture_output=True, text=True)
+
+    def test_head_and_ancestors_of_main_are_accepted(self) -> None:
+        for commit in (self.on_main, self.base):
+            with self.subTest(commit=commit):
+                result = self.check(commit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_side_line_unknown_and_malformed_commits_are_refused(self) -> None:
+        for commit, message in (
+            (self.side, "is not part of main"),
+            ("f" * 40, "is unknown on main"),
+            (self.on_main[:12], "exact 40-character SHA"),
+            ("", "exact 40-character SHA"),
+        ):
+            with self.subTest(commit=commit):
+                result = self.check(commit)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+
+    def test_missing_main_line_fails_closed(self) -> None:
+        result = self.check(self.on_main, "refs/remotes/source/absent")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("main line is not available", result.stderr)
+
+    def test_build_checks_every_source_path_before_pinning(self) -> None:
+        step = source_step(WORKFLOW)
+        self.assertIn('"+refs/heads/main:refs/remotes/source/main"', step)
+        self.assertIn("--filter=tree:0", step)
+        check = 'bash scripts/require-source-on-main.sh "$source_git" "$commit" refs/remotes/source/main'
+        self.assertEqual(step.count(check), 1)
+        # The check runs after both the SHA and the tag path, and before the commit is published.
+        self.assertLess(step.index("\n          fi\n"), step.index(check))
+        self.assertLess(step.index(check), step.index('echo "commit=$commit" >> "$GITHUB_OUTPUT"'))
+        self.assertEqual(step.count('>> "$GITHUB_OUTPUT"'), 1)
+        self.assertNotIn("exit 0", step)
+        self.assertIn("EXIT", step.split("trap", 1)[1].split("\n", 1)[0])
+
+
 class PlatformVerifierContract(unittest.TestCase):
     def test_shell_entrypoints_have_valid_bash_syntax(self) -> None:
-        for script in (POLICY, RELEASE_ASSETS, MACOS_VERIFIER):
+        for script in (POLICY, ON_MAIN, RELEASE_ASSETS, MACOS_VERIFIER):
             with self.subTest(script=script.name):
                 result = subprocess.run(
                     ["bash", "-n", str(script)],
