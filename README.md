@@ -70,3 +70,20 @@ manifest and four cryptographic signatures; v1+ also repeats the native trust
 gates. It publishes the same files without rebuilding, replacing or uploading
 any assets. Create the matching private source tag only after published-release
 readback succeeds; the poller will then see the existing release and do nothing.
+
+### Source commits must be on `main`
+
+`build.yml` builds only source commits that are part of the source repository's
+`main` (`scripts/require-source-on-main.sh`). This applies to exact SHAs, tags
+and the poller. A commit from any other line fails before the build starts.
+
+### Pull request approval
+
+Changes to `main` need the checks "Volle Testsuite" and "Automatische Freigabe"
+plus one approving review. `auto-freigabe.yml` runs from `main` on
+`workflow_run` (after each pull request workflow) and on gate comments. It
+creates the check "Automatische Freigabe" on the pull request head and approves
+only when every check at that exact head is green. Changes under `.github/` or
+`scripts/` also need a comment line `Gate-Urteil: GO <head SHA>`. Only an
+approval ends that check with `success`; every other outcome ends it with
+`failure`. No workflow in this repository uses `pull_request_target`.
