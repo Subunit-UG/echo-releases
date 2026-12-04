@@ -4,14 +4,26 @@
 # Diese Freigabe gibt github-actions[bot], sobald die volle Testsuite und ALLE übrigen
 # Checks am exakten Head grün sind. Keine Rückfrage, kein Klick.
 #
+# AUSLÖSER (beide laufen mit der Definition aus main; ein PR kann die Freigabe-Logik für sich
+# selbst nicht umschreiben):
+# - workflow_run: jeder Abschluss eines Workflows, der bei Pull Requests läuft (auch nach einem
+#   Neustart), bewertet den PR neu.
+# - issue_comment: eine Kommentarzeile "Gate-Urteil: ..." von OWNER/MEMBER/COLLABORATOR an
+#   einem PR bewertet ihn neu. Niemand muss von Hand neu starten.
+#
 # SICHERHEIT:
-# - pull_request_target: Definition kommt immer aus main; ein PR kann die Freigabe-Logik
-#   für sich selbst nicht umschreiben.
 # - Dieser Workflow checkt KEINEN PR-Code aus und führt keinen aus (sonst Cache-Vergiftung
-#   von main möglich, Gate 2026-10-24). Die Tests laufen getrennt in freigabe-tests.yml
-#   unter pull_request; hier wird nur auf deren Ergebnis gewartet.
+#   von main möglich). Die Tests laufen getrennt in freigabe-tests.yml unter pull_request;
+#   hier wird nur auf deren Ergebnis gewartet.
+# - Werte aus dem Ereignis gelangen nur über env: in die Skripte; Kommentartexte nie.
+# - Ein workflow_run- oder issue_comment-Lauf hängt am Commit von main, nicht am PR-Head.
+#   Der Pflicht-Check "Automatische Freigabe" wird darum über die Checks-API am exakten
+#   PR-Head angelegt (in_progress) und am Ende abgeschlossen: success nur, wenn die Freigabe
+#   an genau diesem SHA erteilt wurde; jeder andere Weg (neuerer Head, Ablehnung, Fehler,
+#   Zeitüberschreitung, Abbruch) endet als failure. Nie neutral oder skipped: der Branch-Schutz
+#   wertet beides als bestanden, auch wenn der PR später auf diesen SHA zurückgesetzt wird.
 # - Der Check-Run "Volle Testsuite" muss am exakten Head existieren und grün sein.
-# - Nur PRs aus diesem Repo (Schreibrecht nötig), nie aus Forks; keine Entwürfe.
+# - Nur PRs aus diesem Repo auf main (Schreibrecht nötig), nie aus Forks; keine Entwürfe.
 # - "Volle Testsuite" und "Automatische Freigabe" sind Pflicht-Checks auf main.
 # - Ändert ein PR etwas unter .github/ oder scripts/ (Prüf- und Release-Weg selbst: was als
 #   grün gilt und was mit Signier-Geheimnissen läuft), definiert er sein Grün selbst. Dann gibt es die Freigabe erst mit
@@ -19,43 +31,134 @@
 #   Kommentarzeile "Gate-Urteil: GO <voller Head-SHA>". Ein späteres NO-GO am selben Head hebt
 #   ein früheres GO auf und sperrt jeden PR (auch ohne geschützte Pfade) direkt vor dem Freigeben. Prozess-Mauer gegen stilles
 #   Aufweichen durch Agenten, kein Schutz gegen böswillige Schreibrechte (gleiche Identität).
-# - Neue Testläufe und Gate-Urteile stoßen eine fehlgeschlagene Freigabe von selbst neu an
-#   (auto-freigabe-nachlauf.yml); niemand muss von Hand neu starten.
+# - Eine bereits erteilte Freigabe zieht ein späteres NO-GO zurück (auto-freigabe-nachlauf.yml).
 
 name: Automatische Freigabe
+# Der Lauftitel nennt den PR; auto-freigabe-nachlauf.yml findet daran laufende Bewertungen.
+run-name: >-
+  Automatische Freigabe: ${{ github.event_name == 'issue_comment' && format('PR #{0}', github.event.issue.number)
+  || github.event.workflow_run.pull_requests[0] && format('PR #{0}', github.event.workflow_run.pull_requests[0].number)
+  || github.event.workflow_run.head_branch }}
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main]
+  # Alle Workflows, die bei Pull Requests laufen (beide Repos, gleiche Datei; ein Name ohne
+  # Workflow im Repo löst nie aus). Fehlt einer, bewertet dessen Abschluss den PR nicht neu.
+  # Die Testsuite prüft, dass jeder pull_request-Workflow hier steht.
+  workflow_run:
+    workflows: [Freigabe-Tests, Fleet-Manifest prüfen, release-contract, "Signing tools probe (no credentials)"]
+    types: [completed]
+  issue_comment:
+    types: [created, edited]
 
 permissions: {}
 
-concurrency:
-  group: auto-freigabe-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
-  freigeben:
-    name: Automatische Freigabe
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+  pr-ermitteln:
+    name: PR und Head ermitteln
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.event == 'pull_request'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && contains(github.event.comment.body, 'Gate-Urteil:')
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 5
     permissions:
+      contents: read # PRs zu einem Commit (commits/{sha}/pulls)
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.pr.outputs.pr }}
+      sha: ${{ steps.pr.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      EREIGNIS: ${{ github.event_name }}
+      RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+      RUN_PRS: ${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}
+      KOMMENTAR_PR: ${{ github.event.issue.number }}
+    steps:
+      - name: Genau einen offenen PR aus diesem Repo auf main am exakten Head finden
+        id: pr
+        run: |
+          set -euo pipefail
+          if [ "$EREIGNIS" = "workflow_run" ]; then
+            if ! [[ "$RUN_SHA" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::Ungültiger Head-SHA im Ereignis"; exit 1; fi
+            kandidaten="$RUN_PRS"
+            # ohne PR-Liste im Ereignis: PRs zum Commit über die API; ein API-Fehler bricht ab
+            if [ -z "$kandidaten" ]; then
+              kandidaten=$(gh api "repos/$REPO/commits/$RUN_SHA/pulls?per_page=100" --paginate -q '.[].number')
+            fi
+          else
+            kandidaten="$KOMMENTAR_PR"
+          fi
+          treffer=0; pr=""; sha=""
+          # eigene Eingabe (fd 3): gh im Schleifenrumpf liest nie die Kandidatenliste
+          while read -r nr <&3; do
+            [ -n "$nr" ] || continue
+            if ! [[ "$nr" =~ ^[1-9][0-9]*$ ]]; then echo "::error::Ungültige PR-Nummer"; exit 1; fi
+            # Abruf allein: ein API-Fehler bricht ab (fail-closed)
+            daten=$(gh api "repos/$REPO/pulls/$nr" \
+              -q '[.state, .draft, .head.sha, (.head.repo.full_name // "-"), .base.ref, (.base.repo.full_name // "-")] | @tsv')
+            IFS=$'\t' read -r state draft head head_repo base base_repo <<<"$daten"
+            if [ "$state" != "open" ] || [ "$draft" != "false" ] || [ "$head_repo" != "$REPO" ] \
+               || [ "$base" != "main" ] || [ "$base_repo" != "$REPO" ]; then
+              echo "PR #$nr: nicht offen, Entwurf, nicht aus diesem Repo oder nicht auf main"; continue
+            fi
+            if [ "$EREIGNIS" = "workflow_run" ] && [ "$head" != "$RUN_SHA" ]; then
+              echo "PR #$nr: Lauf nicht am aktuellen Head $head"; continue
+            fi
+            treffer=$((treffer + 1)); pr="$nr"; sha="$head"
+          done 3< <(tr -s ' ' '\n' <<<"$kandidaten" | sort -u)
+          if [ "$treffer" -eq 0 ]; then echo "::notice::Kein offener PR aus diesem Repo auf main am Head, nichts zu bewerten"; exit 0; fi
+          if [ "$treffer" -gt 1 ]; then echo "::error::Mehrere PRs am selben Head, keine eindeutige Freigabe"; exit 1; fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::Ungültiger Head-SHA von der API"; exit 1; fi
+          echo "PR #$pr am Head $sha"
+          { echo "pr=$pr"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+
+  freigeben:
+    name: Freigabe prüfen und erteilen
+    needs: pr-ermitteln
+    if: needs.pr-ermitteln.outputs.pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    # Eine Gruppe je PR, über die aufgelöste PR-Nummer (für workflow_run und issue_comment
+    # dieselbe). Die Gruppe gilt erst für diesen Job: ein veraltetes Ereignis (etwa ein später
+    # endender Lauf an einem älteren Head) endet schon in pr-ermitteln und kann keine laufende
+    # Bewertung des aktuellen Heads abbrechen. cancel-in-progress: jeder neue Anlass bewertet
+    # alles am Head neu; der abgebrochene ältere Lauf schließt seinen Check-Run als failure ab.
+    concurrency:
+      group: auto-freigabe-${{ needs.pr-ermitteln.outputs.pr }}
+      cancel-in-progress: true
+    permissions:
+      checks: write
       pull-requests: write
-      checks: read
       statuses: read
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      PR: ${{ github.event.pull_request.number }}
-      SHA: ${{ github.event.pull_request.head.sha }}
+      PR: ${{ needs.pr-ermitteln.outputs.pr }}
+      SHA: ${{ needs.pr-ermitteln.outputs.sha }}
     steps:
+      - name: Check-Run "Automatische Freigabe" am exakten Head anlegen
+        id: check
+        env:
+          LAUF_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          id=$(gh api -X POST "repos/$REPO/check-runs" -f name="Automatische Freigabe" -f head_sha="$SHA" \
+            -f status=in_progress -f external_id="$GITHUB_RUN_ID" -f details_url="$LAUF_URL" \
+            -f "output[title]=Freigabe wird geprüft" -f "output[summary]=Bewertung von PR #$PR am Head $SHA läuft." -q .id)
+          if ! [[ "$id" =~ ^[0-9]+$ ]]; then echo "::error::Check-Run nicht angelegt"; exit 1; fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
       - name: Auf volle Testsuite und alle übrigen Checks am exakten Head warten
+        id: warten
+        timeout-minutes: 72
         run: |
           set -euo pipefail
           for _ in $(seq 1 140); do
-            # der eigene Job (auch aus früheren Läufen am selben Head) zählt nicht mit
+            # der eigene Check-Run (auch aus früheren Läufen am selben Head) zählt nicht mit
             # Standardfilter "latest": je Suite nur der letzte Versuch (ein Neustart ersetzt den roten).
             # Über Suiten hinweg zählt ein abgebrochener Lauf nicht, wenn danach ein neuerer
             # gleichnamiger derselben App kam (cancel-in-progress); ein roter wird nie ausgeblendet.
@@ -74,6 +177,7 @@ jobs:
           done
           echo "::error::Zeitüberschreitung: Checks nach 70 min nicht fertig"; exit 1
       - name: Änderungen am Prüf- und Release-Weg (.github/, scripts/) brauchen ein Gate-Urteil
+        id: gate
         run: |
           set -euo pipefail
           changed=$(gh api "repos/$REPO/pulls/$PR" -q .changed_files)
@@ -94,11 +198,18 @@ jobs:
           echo "::error::Änderung am Prüf-/Release-Weg (.github/, scripts/): Freigabe erst mit der Kommentarzeile 'Gate-Urteil: GO $SHA' einer Instanz, die nicht gebaut hat. Der Kommentar stößt die Freigabe von selbst neu an."
           exit 1
       - name: Freigeben, wenn der Head unverändert ist
+        id: freigeben
         run: |
           set -euo pipefail
-          read -r state head draft < <(gh api "repos/$REPO/pulls/$PR" -q '[.state, .head.sha, .draft] | @tsv')
-          if [ "$state" != "open" ] || [ "$head" != "$SHA" ] || [ "$draft" != "false" ]; then
-            echo "::notice::PR geändert (state=$state head=$head draft=$draft), keine Freigabe für $SHA"; exit 0
+          # Abruf allein: ein API-Fehler bricht ab (fail-closed)
+          daten=$(gh api "repos/$REPO/pulls/$PR" -q '[.state, .head.sha, .draft] | @tsv')
+          IFS=$'\t' read -r state head draft <<<"$daten"
+          if [ "$head" != "$SHA" ]; then
+            echo "::notice::PR hat einen neueren Head ($head), keine Freigabe für $SHA"
+            echo "ergebnis=ueberholt" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [ "$state" != "open" ] || [ "$draft" != "false" ]; then
+            echo "::error::PR nicht offen oder Entwurf (state=$state draft=$draft), keine Freigabe für $SHA"; exit 1
           fi
           # ein NO-GO als letztes Urteil am Head sperrt jeden PR, unmittelbar vor dem Freigeben geprüft
           # Abruf allein: ein API-Fehler bricht den Schritt ab (fail-closed), nur "kein Treffer" ist ok
@@ -121,3 +232,38 @@ jobs:
               echo "::error::NO-GO während der Freigabe eingegangen, Freigabe zurückgezogen"; exit 1 ;;
           esac
           echo "Freigegeben: PR #$PR am $SHA"
+          echo "ergebnis=success" >> "$GITHUB_OUTPUT"
+      - name: Check-Run abschließen (success nur nach erteilter Freigabe)
+        id: abschluss
+        if: always() && steps.check.outputs.id != ''
+        env:
+          CHECK_ID: ${{ steps.check.outputs.id }}
+          JOB_STATUS: ${{ job.status }}
+          ERGEBNIS: ${{ steps.freigeben.outputs.ergebnis }}
+          WARTEN: ${{ steps.warten.outcome }}
+          GATE: ${{ steps.gate.outcome }}
+        run: |
+          set -euo pipefail
+          # success nur nach erteilter Freigabe an genau diesem SHA; alles andere ist failure
+          # (nie neutral oder skipped: beides zählt im Branch-Schutz als bestanden)
+          fazit=failure; titel="Keine Freigabe für diesen Commit"
+          if [ "$JOB_STATUS" = "success" ] && [ "$ERGEBNIS" = "success" ]; then
+            fazit=success; titel="Freigegeben"; text="Volle Testsuite und alle übrigen Checks grün; Freigabe am Head $SHA erteilt."
+          elif [ "$JOB_STATUS" = "success" ] && [ "$ERGEBNIS" = "ueberholt" ]; then
+            titel="Head geändert, überholt: keine Freigabe für diesen Commit"
+            text="Der PR hat inzwischen einen neueren Head; $SHA wird nicht freigegeben. Der neuere Head wird eigens bewertet."
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            titel="Abgebrochen: keine Freigabe für diesen Commit"
+            text="Bewertung abgebrochen (neuerer Anlass oder Gate-Urteil NO-GO); keine Freigabe."
+          else
+            if [ "$WARTEN" != "success" ]; then
+              text="Volle Testsuite fehlt, ein Check am Head ist nicht grün, oder die Wartezeit ist abgelaufen."
+            elif [ "$GATE" != "success" ]; then
+              text="Änderung unter .github/ oder scripts/: Freigabe erst mit der Kommentarzeile 'Gate-Urteil: GO $SHA'."
+            else
+              text="Letztes Gate-Urteil am Head ist NO-GO, der PR ist nicht offen oder Entwurf, oder die Freigabe ist fehlgeschlagen."
+            fi
+          fi
+          gh api -X PATCH "repos/$REPO/check-runs/$CHECK_ID" -f status=completed -f conclusion="$fazit" \
+            -f "output[title]=$titel" -f "output[summary]=$text" >/dev/null
+          echo "Check-Run $CHECK_ID am Head $SHA: $fazit"
