@@ -1797,12 +1797,14 @@ def release_matrix_rows(workflow: str) -> list[tuple[str, str]]:
 
 
 def cargo_args(args: str) -> tuple[str | None, set[str]]:
-    tokens = args.split()
+    tokens: list[str] = []
+    for token in args.split():
+        tokens.extend(token.split("=", 1) if token.startswith("--") and "=" in token else [token])
     target, features = None, set()
     for flag, value in zip(tokens, tokens[1:]):
         if flag == "--target":
             target = value
-        elif flag == "--features":
+        elif flag in ("--features", "-F"):
             features.update(part for part in value.split(",") if part)
     return target, features
 
@@ -1822,6 +1824,10 @@ def local_engine_acceleration_errors(
     errors: list[str] = []
     if not rows:
         return ["release matrix rows not found"]
+    # Every platform entry must be readable; an unparsed row would pass silently.
+    declared = re.findall(r"(?m)^\s*-?\s*platform:\s*(\S+)", workflow)
+    if len(declared) != len(rows):
+        errors.append(f"release matrix has {len(declared)} platform entries, {len(rows)} in the checked format")
     seen: set[str] = set()
     for platform, args in rows:
         if platform in seen:
@@ -1890,6 +1896,10 @@ class LocalEngineAccelerationContract(unittest.TestCase):
                 WORKFLOW.replace(linux, linux + '          - platform: ubuntu-24.04-arm\n            args: "--features local-whisper"\n', 1),
                 {},
             ),
+            "row in another format": (
+                WORKFLOW.replace(linux, linux + "          - platform: ubuntu-22.04\n            args: '--features local-whisper'\n", 1),
+                {},
+            ),
             "exception expired": (WORKFLOW, {"today": datetime.date(2027, 1, 16)}),
             "exception without reason": (
                 WORKFLOW,
@@ -1902,6 +1912,14 @@ class LocalEngineAccelerationContract(unittest.TestCase):
                 if not overrides:
                     self.assertNotEqual(mutant, WORKFLOW)
                 self.assertTrue(local_engine_acceleration_errors(mutant, **overrides))
+
+    def test_cargo_args_reads_both_flag_spellings(self) -> None:
+        self.assertEqual(cargo_args("--features local-whisper-gpu"), (None, {"local-whisper-gpu"}))
+        self.assertEqual(cargo_args("--features=local-whisper-gpu"), (None, {"local-whisper-gpu"}))
+        self.assertEqual(
+            cargo_args("--target=aarch64-apple-darwin -F local-whisper,other"),
+            ("aarch64-apple-darwin", {"local-whisper", "other"}),
+        )
 
 
 if __name__ == "__main__":
