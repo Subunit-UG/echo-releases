@@ -1771,5 +1771,138 @@ class CloudSigningProbeContract(unittest.TestCase):
                 self.assertTrue(cloud_probe_errors(mutant))
 
 
+# Every release platform builds the on-device engine on its accelerator.
+# "vulkan": the row enables `local-whisper-gpu`.
+# "metal": the row targets aarch64-apple-darwin with `local-whisper`; the
+# source enables the Metal backend for that target whenever the engine is on.
+LOCAL_ENGINE_ACCELERATED = {
+    "ubuntu-24.04": "vulkan",
+    "windows-latest": "vulkan",
+    "macos-15": "metal",
+}
+
+# A CPU-only row needs a reason, a retire condition and a review date. The
+# contract fails once the review date has passed.
+LOCAL_ENGINE_CPU_EXCEPTIONS = {
+    "windows-11-arm": {
+        "reason": "Vulkan on Snapdragon X (Adreno) is not verified for whisper.cpp yet",
+        "retire_when": "a GPU build is measured on a Windows ARM device and ships",
+        "review_by": "2027-01-15",
+    },
+}
+
+
+def release_matrix_rows(workflow: str) -> list[tuple[str, str]]:
+    return re.findall(r'(?m)^          - platform: (\S+)\n            args: "([^"]*)"$', workflow)
+
+
+def cargo_args(args: str) -> tuple[str | None, set[str]]:
+    tokens = args.split()
+    target, features = None, set()
+    for flag, value in zip(tokens, tokens[1:]):
+        if flag == "--target":
+            target = value
+        elif flag == "--features":
+            features.update(part for part in value.split(",") if part)
+    return target, features
+
+
+def local_engine_acceleration_errors(
+    workflow: str,
+    accelerated: dict[str, str] | None = None,
+    exceptions: dict[str, dict[str, str]] | None = None,
+    today: "datetime.date | None" = None,
+) -> list[str]:
+    import datetime
+
+    accelerated = LOCAL_ENGINE_ACCELERATED if accelerated is None else accelerated
+    exceptions = LOCAL_ENGINE_CPU_EXCEPTIONS if exceptions is None else exceptions
+    today = datetime.date.today() if today is None else today
+    rows = release_matrix_rows(workflow)
+    errors: list[str] = []
+    if not rows:
+        return ["release matrix rows not found"]
+    seen: set[str] = set()
+    for platform, args in rows:
+        if platform in seen:
+            errors.append(f"{platform}: duplicate matrix row")
+        seen.add(platform)
+        target, features = cargo_args(args)
+        if "local-whisper" not in features and "local-whisper-gpu" not in features:
+            errors.append(f"{platform}: release build without the on-device engine")
+            continue
+        backend = accelerated.get(platform)
+        if backend == "vulkan":
+            if "local-whisper-gpu" not in features:
+                errors.append(f"{platform}: expected the Vulkan engine (local-whisper-gpu)")
+        elif backend == "metal":
+            if target != "aarch64-apple-darwin" or "local-whisper" not in features:
+                errors.append(f"{platform}: expected aarch64-apple-darwin with local-whisper (Metal)")
+            if "local-whisper-gpu" in features:
+                errors.append(f"{platform}: Vulkan feature on the Metal platform")
+        elif backend is not None:
+            errors.append(f"{platform}: unknown backend {backend!r}")
+        elif platform in exceptions:
+            entry = exceptions[platform]
+            if "local-whisper-gpu" in features:
+                errors.append(f"{platform}: accelerated now, move it out of the CPU exceptions")
+            for key in ("reason", "retire_when", "review_by"):
+                if not str(entry.get(key, "")).strip():
+                    errors.append(f"{platform}: CPU exception without {key}")
+            review_by = str(entry.get("review_by", "")).strip()
+            if review_by:
+                try:
+                    due = datetime.date.fromisoformat(review_by)
+                except ValueError:
+                    errors.append(f"{platform}: review_by is not an ISO date")
+                else:
+                    if due < today:
+                        errors.append(f"{platform}: CPU exception expired on {review_by}")
+        else:
+            errors.append(f"{platform}: no accelerator decision for the on-device engine")
+    for platform in sorted((set(accelerated) | set(exceptions)) - seen):
+        errors.append(f"{platform}: listed but not in the release matrix")
+    for platform in sorted(set(accelerated) & set(exceptions)):
+        errors.append(f"{platform}: both accelerated and CPU exception")
+    return errors
+
+
+class LocalEngineAccelerationContract(unittest.TestCase):
+    def test_every_release_platform_uses_its_accelerator(self) -> None:
+        self.assertEqual(local_engine_acceleration_errors(WORKFLOW), [])
+        platforms = {platform for platform, _ in release_matrix_rows(WORKFLOW)}
+        self.assertEqual(platforms, set(LOCAL_ENGINE_ACCELERATED) | set(LOCAL_ENGINE_CPU_EXCEPTIONS))
+
+    def test_contract_rejects_each_acceleration_mutation(self) -> None:
+        import datetime
+
+        linux = '          - platform: ubuntu-24.04\n            args: "--features local-whisper-gpu"\n'
+        mac = '          - platform: macos-15\n            args: "--target aarch64-apple-darwin --features local-whisper"\n'
+        self.assertIn(linux, WORKFLOW)
+        self.assertIn(mac, WORKFLOW)
+        mutants = {
+            "linux on cpu": (WORKFLOW.replace(linux, linux.replace("local-whisper-gpu", "local-whisper"), 1), {}),
+            "linux without engine": (WORKFLOW.replace(linux, linux.replace("--features local-whisper-gpu", "--locked"), 1), {}),
+            "mac on intel": (WORKFLOW.replace(mac, mac.replace("aarch64-apple-darwin", "x86_64-apple-darwin"), 1), {}),
+            "mac without target": (WORKFLOW.replace(mac, mac.replace("--target aarch64-apple-darwin ", ""), 1), {}),
+            "mac with vulkan": (WORKFLOW.replace(mac, mac.replace("local-whisper\"", "local-whisper-gpu\""), 1), {}),
+            "new platform without decision": (
+                WORKFLOW.replace(linux, linux + '          - platform: ubuntu-24.04-arm\n            args: "--features local-whisper"\n', 1),
+                {},
+            ),
+            "exception expired": (WORKFLOW, {"today": datetime.date(2027, 1, 16)}),
+            "exception without reason": (
+                WORKFLOW,
+                {"exceptions": {"windows-11-arm": {"retire_when": "x", "review_by": "2099-01-01"}}},
+            ),
+            "exception dropped": (WORKFLOW, {"exceptions": {}}),
+        }
+        for label, (mutant, overrides) in mutants.items():
+            with self.subTest(mutation=label):
+                if not overrides:
+                    self.assertNotEqual(mutant, WORKFLOW)
+                self.assertTrue(local_engine_acceleration_errors(mutant, **overrides))
+
+
 if __name__ == "__main__":
     unittest.main()
