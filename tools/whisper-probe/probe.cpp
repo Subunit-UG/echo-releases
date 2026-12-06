@@ -189,6 +189,10 @@ int main(int argc, char **argv) {
             const int rc = whisper_full(ctx, params, samples.data(), int(samples.size()));
             const double ms = ms_since(start);
             std::string text;
+            const char *lang = rc == 0 ? whisper_lang_str(whisper_full_lang_id(ctx)) : nullptr;
+            if (lang == nullptr) {
+                lang = "";
+            }
             if (rc == 0) {
                 const int segments = whisper_full_n_segments(ctx);
                 for (int s = 0; s < segments; ++s) {
@@ -199,7 +203,7 @@ int main(int argc, char **argv) {
             }
             std::printf("{\"event\":\"run\",\"ok\":%s,\"file\":\"%s\",\"run\":%d,\"threads\":%d,\"audio_s\":%.3f,\"ms\":%.1f,\"rtf\":%.4f,\"lang\":\"%s\",\"text\":\"%s\"}\n",
                         rc == 0 ? "true" : "false", json_escape(argv[a]).c_str(), run, params.n_threads, audio_s, ms,
-                        ms / 1000.0 / audio_s, whisper_lang_str(whisper_full_lang_id(ctx)), json_escape(text).c_str());
+                        ms / 1000.0 / audio_s, lang, json_escape(text).c_str());
             std::fflush(stdout);
         }
     }

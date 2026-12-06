@@ -50,8 +50,14 @@ jobs:
           & "$cmakeBin\cmake.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "CMake 4.4.4 not runnable" }
           "$cmakeBin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          choco install ninja --no-progress -y
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw "ninja missing" }
+          $ninjaZip = "$env:RUNNER_TEMP\ninja-winarm64.zip"
+          Invoke-WebRequest -Uri "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-winarm64.zip" -OutFile $ninjaZip
+          $sha = (Get-FileHash -Algorithm SHA256 $ninjaZip).Hash.ToLower()
+          if ($sha -ne "e52f0bdef9dfb1003229dbd6508a508c4073fd017247002adc66e5e806cb0391") { throw "Ninja download hash mismatch: $sha" }
+          Expand-Archive -Path $ninjaZip -DestinationPath "$env:RUNNER_TEMP\ninja" -Force
+          & "$env:RUNNER_TEMP\ninja\ninja.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "ninja not runnable" }
+          "$env:RUNNER_TEMP\ninja" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - name: MSVC env for clang-cl (ARM64 CRT)
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1

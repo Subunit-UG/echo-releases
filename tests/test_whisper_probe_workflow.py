@@ -24,6 +24,7 @@ def probe_errors(workflow: str) -> list[str]:
         (r"inputs\.", "inputs"),
         (r"contents: write|id-token|gh release|GITHUB_TOKEN", "write access"),
         (r"SOURCE_REPO|echo-app|DEPLOY_KEY", "private source"),
+        (r"\b(choco|winget|scoop|pip|npm) install\b", "unpinned package manager installs"),
     ):
         if re.search(pattern, workflow):
             errors.append(f"probe must not use {label}")
@@ -67,6 +68,7 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "credentials kept": PROBE.replace("persist-credentials: false", "persist-credentials: true", 1),
             "no SVE scan": PROBE.replace("binary contains SVE/SME instructions", "skipped", 1),
             "private source": PROBE.replace("tools/whisper-probe -B build", "tools/whisper-probe -B build # echo-app", 1),
+            "package manager": PROBE.replace("Expand-Archive -Path $ninjaZip", "choco install ninja -y\n          Expand-Archive -Path $ninjaZip", 1),
         }
         for label, mutant in mutants.items():
             with self.subTest(mutation=label):
