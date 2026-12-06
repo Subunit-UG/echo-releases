@@ -76,13 +76,15 @@ readback succeeds; the poller will then see the existing release and do nothing.
 The Store-Importer uses signed attestations for macOS and Windows downloads.
 After Stable publication, `store-attestation.yml` verifies every native asset
 and attaches an `attest-<platform>-<version>.json` and its `.sig` for each
-platform that passes. A failed platform verification fails the workflow.
+platform that passes. It also attaches a verified Tauri updater `.sig` for each
+DMG covered by the macOS attestation. A failed platform verification fails the
+workflow.
 
 For an existing release, open **Actions → Store attestation → Run workflow**
 and enter its tag (for example `v0.6.115`). Enable `ersetzen` only to replace
-attestation assets for the platforms that pass. Signing uses the protected
-signing environment. When rotating the updater key, keep the public key in
-`scripts/store-attestation-tauri.conf.json` in sync with `tauri.conf.json`.
+attestation assets and DMG signatures for the platforms that pass. Signing uses
+the protected signing environment. When rotating the updater key, keep the public
+key in `scripts/store-attestation-tauri.conf.json` in sync with `tauri.conf.json`.
 
 ### Source commits must be on `main`
 
