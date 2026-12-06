@@ -155,7 +155,10 @@ jobs:
           )
           switch ($env:ARCH) {
             'baseline' { }
-            'v82' { $defs += @('-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16') }
+            # The pinned x86_64 CMake runs emulated and reports the host as
+            # AMD64, so ggml would configure its x86 CPU backend. Name the
+            # target processor explicitly for the ARM kernels.
+            'v82' { $defs += @('-DCMAKE_SYSTEM_PROCESSOR=ARM64', '-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16') }
             default { throw "unknown arch $env:ARCH" }
           }
           switch ($env:BACKEND) {
@@ -166,8 +169,13 @@ jobs:
             }
             default { throw "unknown backend $env:BACKEND" }
           }
-          cmake -S tools/whisper-probe -B build @defs
-          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          $configure = @(cmake -S tools/whisper-probe -B build @defs 2>&1)
+          $code = $LASTEXITCODE
+          $configure
+          if ($code -ne 0) { throw "configure failed" }
+          $cpuVariant = @($configure | Select-String -Pattern 'Adding CPU backend variant ggml-cpu:.*') | ForEach-Object { $_.Line.Trim() }
+          "CPU backend: $cpuVariant"
+          if ($env:ARCH -eq 'v82' -and -not ($configure | Select-String -SimpleMatch 'ARM detected')) { throw "ggml did not configure its ARM CPU backend" }
           cmake --build build --target whisper-probe
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
