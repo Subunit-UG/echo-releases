@@ -193,15 +193,16 @@ jobs:
           $found = @()
           $insn = 0
           # Symbols from the linker map (address, name, object), sorted by address.
-          $symbols = @()
+          $list = [System.Collections.Generic.List[object]]::new()
           if (Test-Path build\whisper-probe.map) {
-            foreach ($m in Get-Content build\whisper-probe.map) {
+            foreach ($m in [System.IO.File]::ReadLines("$PWD\build\whisper-probe.map")) {
               if ($m -match '^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$') {
-                $symbols += [pscustomobject]@{ Address = [Convert]::ToUInt64($Matches[2], 16); Name = $Matches[1]; Object = $Matches[3] }
+                $list.Add([pscustomobject]@{ Address = [Convert]::ToUInt64($Matches[2], 16); Name = $Matches[1]; Object = $Matches[3] })
               }
             }
-            $symbols = @($symbols | Sort-Object Address)
           }
+          $symbols = @($list | Sort-Object Address)
+          "map symbols: $($symbols.Count)"
           function Find-Symbol([UInt64]$address) {
             $best = $null
             foreach ($s in $symbols) { if ($s.Address -le $address) { $best = $s } else { break } }
