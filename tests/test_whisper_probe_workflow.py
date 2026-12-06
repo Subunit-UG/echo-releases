@@ -54,6 +54,10 @@ def probe_errors(workflow: str) -> list[str]:
         errors.append("DLL import check missing")
     if "armv8.2 dotprod/fp16 code missing" not in workflow:
         errors.append("dotprod/fp16 presence check missing")
+    if "disassembly not recognised" not in workflow:
+        errors.append("scans need a control that they recognise instructions")
+    if re.search(r"'\^\\s\+\[0-9a-f\]\+:", workflow):
+        errors.append("instruction lines may start without indentation")
     if "'-DCMAKE_SYSTEM_NAME=Windows', '-DCMAKE_SYSTEM_PROCESSOR=ARM64'" not in workflow:
         errors.append("emulated CMake must be told the ARM64 target processor")
     if "ggml did not configure its ARM CPU backend" not in workflow:
@@ -80,6 +84,8 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "OpenMP on": PROBE.replace("'-DGGML_OPENMP=OFF'", "'-DGGML_OPENMP=ON'", 1),
             "no DLL check": PROBE.replace("binary imports DLLs a device may lack", "skipped", 1),
             "no feature check": PROBE.replace("armv8.2 dotprod/fp16 code missing", "skipped", 1),
+            "no scan control": PROBE.replace("disassembly not recognised", "skipped"),
+            "indentation required": PROBE.replace("'^\\s*[0-9a-f]+:\\s'", "'^\\s+[0-9a-f]+:\\s'", 1),
             "host processor": PROBE.replace("'-DCMAKE_SYSTEM_PROCESSOR=ARM64', ", "", 1),
             "processor without system name": PROBE.replace("'-DCMAKE_SYSTEM_NAME=Windows', ", "", 1),
             "no ARM configure check": PROBE.replace("ggml did not configure its ARM CPU backend", "skipped", 1),
@@ -91,6 +97,59 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
                 self.assertNotEqual(mutant, PROBE)
                 self.assertTrue(probe_errors(mutant))
 
+
+
+# llvm-objdump prints instruction lines with the address first, with or
+# without indentation, in generic or Apple operand syntax.
+SAMPLES = {
+    "sdot": ["140001000: 4e829485     \tsdot\tv5.4s, v4.16b, v2.16b", "  1400: 4e829485 \tsdot\tv5.4s, v4.16b, v2.16b", "10005f12c: 4e829485    \tsdot.4s\tv5, v4, v2"],
+    "fp16": ["140001004: 4e420c20     \tfmla\tv0.8h, v1.8h, v2.8h", "10005f130: 4e420c20    \tfmla.8h\tv0, v1, v2"],
+    "f32": ["140001008: 4e22cc20     \tfmla\tv0.4s, v1.4s, v2.4s", "10005f134: 4e22cc20    \tfmla.4s\tv0, v1, v2"],
+    "sve": ["14000100c: 04bf5028     \trdvl\tx8, #1", "   14000100c: 2518e3e0 \tptrue\tp0.b"],
+    "plain": ["140001010: d10083ff     \tsub\tsp, sp, #0x20"],
+    "noise": ["0000000140001000 <ggml_vec_dot_f16>:", "  Imports: KERNEL32.dll", "dot product: 0, FP16 vector multiply-add: 0"],
+}
+
+
+def pattern(fragment: str) -> re.Pattern[str]:
+    match = re.search(r"'(\^\\s\*\[0-9a-f\]\+:\\s[^']*)'", fragment)
+    assert match, fragment
+    return re.compile(match.group(1))
+
+
+class WhisperProbeScanPatterns(unittest.TestCase):
+    """The scan patterns must hit real instruction lines and nothing else."""
+
+    def scan_patterns(self) -> dict[str, re.Pattern[str]]:
+        lines = {key: next(l for l in PROBE.splitlines() if marker in l) for key, marker in (
+            ("insn", "$insn = @($asm | Select-String"),
+            ("f32", "$f32 = @("),
+            ("sdot", "$sdot = @("),
+            ("fp16", "$fp16 = @("),
+        )}
+        found = {key: pattern(line) for key, line in lines.items()}
+        sve_line = next(l for l in PROBE.splitlines() if "rdvl|addvl" in l)
+        found["sve"] = re.compile(re.search(r"'([^']*rdvl[^']*)'", sve_line).group(1))
+        return found
+
+    def test_patterns_hit_both_objdump_syntaxes_and_no_other_lines(self) -> None:
+        patterns = self.scan_patterns()
+        for key in ("sdot", "fp16", "f32"):
+            for line in SAMPLES[key]:
+                with self.subTest(pattern=key, line=line):
+                    self.assertTrue(patterns[key].search(line))
+            for other in ("plain", "noise", "sve") + tuple(k for k in ("sdot", "fp16", "f32") if k != key):
+                for line in SAMPLES[other]:
+                    with self.subTest(pattern=key, negative=line):
+                        self.assertIsNone(patterns[key].search(line))
+        for line in SAMPLES["sve"]:
+            self.assertTrue(patterns["sve"].search(line))
+        for line in SAMPLES["plain"] + SAMPLES["noise"] + SAMPLES["sdot"] + SAMPLES["fp16"]:
+            self.assertIsNone(patterns["sve"].search(line))
+        for line in SAMPLES["plain"] + SAMPLES["sdot"] + SAMPLES["fp16"] + SAMPLES["f32"] + SAMPLES["sve"]:
+            self.assertTrue(patterns["insn"].search(line))
+        for line in SAMPLES["noise"]:
+            self.assertIsNone(patterns["insn"].search(line))
 
 if __name__ == "__main__":
     unittest.main()

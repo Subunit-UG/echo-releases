@@ -186,16 +186,22 @@ jobs:
           $asm = & llvm-objdump -d --mattr=+v8a,+neon,+sve,+sve2,+sme $exe
           if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
           # Report every hit with the function it sits in, so a finding can be traced.
+          # Instruction lines start with the address, with or without indentation.
           $label = ''
           $found = @()
+          $insn = 0
           foreach ($line in $asm) {
             if ($line -match '^[0-9a-f]+ <(.+)>:$') { $label = $Matches[1]; continue }
-            if ($line -match '^\s+[0-9a-f]+:\s.*\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b') {
+            if ($line -notmatch '^\s*[0-9a-f]+:\s') { continue }
+            $insn++
+            if ($line -match '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b') {
               $found += "$label :: $($line.Trim())"
             }
           }
+          # A scan that recognises no instruction lines proves nothing.
+          if ($insn -lt 10000) { throw "disassembly not recognised ($insn instruction lines)" }
           $hits = $found.Count
-          "SVE/SME instructions: $hits"
+          "SVE/SME instructions: $hits (of $insn instructions)"
           $found | Select-Object -First 40
           if ($hits -ne 0) { throw "binary contains SVE/SME instructions" }
 
@@ -219,9 +225,13 @@ jobs:
         run: |
           $asm = & llvm-objdump -d --mattr=+v8.2a,+dotprod,+fullfp16 build\whisper-probe.exe
           if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
-          $sdot = @($asm | Select-String -Pattern '^\s+[0-9a-f]+:\s.*\b[su]dot\b').Count
-          $fp16 = @($asm | Select-String -Pattern '^\s+[0-9a-f]+:\s.*\bfml[as]\s+v[0-9]+\.8h').Count
-          "dot product instructions: $sdot, FP16 vector multiply-add: $fp16"
+          $insn = @($asm | Select-String -Pattern '^\s*[0-9a-f]+:\s').Count
+          # Control: plain NEON f32 multiply-add exists in every ggml ARM build.
+          $f32 = @($asm | Select-String -Pattern '^\s*[0-9a-f]+:\s.*\bfml[as](\.4s|\s+v[0-9]+\.4s)').Count
+          $sdot = @($asm | Select-String -Pattern '^\s*[0-9a-f]+:\s.*\b[su]dot\b').Count
+          $fp16 = @($asm | Select-String -Pattern '^\s*[0-9a-f]+:\s.*\bfml[as](\.8h|\s+v[0-9]+\.8h)').Count
+          "instructions: $insn, NEON f32 multiply-add (control): $f32, dot product: $sdot, FP16 vector multiply-add: $fp16"
+          if ($insn -lt 10000 -or $f32 -eq 0) { throw "disassembly not recognised" }
           if ($sdot -eq 0 -or $fp16 -eq 0) { throw "armv8.2 dotprod/fp16 code missing" }
 
       - name: Package
