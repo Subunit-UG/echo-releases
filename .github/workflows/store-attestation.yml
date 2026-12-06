@@ -1,0 +1,181 @@
+name: Store attestation
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z)
+        required: true
+        type: string
+      ersetzen:
+        description: Replace existing attestation assets
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      release_id:
+        type: string
+      ersetzen:
+        default: false
+        type: boolean
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    outputs:
+      proof: ${{ steps.attest.outputs.proof }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Download macOS release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          python3 scripts/store-attestation-release.py fetch --tag "$TAG" --platform macos \
+            --directory "$RUNNER_TEMP/store-attestation"
+      - id: attest
+        name: Verify notarization and record verified assets
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_AUTHORITY: ${{ vars.APPLE_SIGNING_AUTHORITY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob nocaseglob
+          directory="$RUNNER_TEMP/store-attestation"
+          archives=("$directory"/native/*.app.tar.gz)
+          images=("$directory"/native/*.dmg)
+          if (( ${#archives[@]} == 0 || ${#images[@]} == 0 )); then
+            echo "::error::Release must contain a macOS app archive and DMG"
+            exit 1
+          fi
+          for ((i=0; i<${#archives[@]} || i<${#images[@]}; i++)); do
+            bash scripts/verify-platform-macos.sh \
+              "${archives[i % ${#archives[@]}]}" "${images[i % ${#images[@]}]}" \
+              ai.subunit.echo "${TAG#v}" "$APPLE_TEAM_ID" "$APPLE_SIGNING_AUTHORITY"
+          done
+          python3 scripts/store-attestation-release.py emit --tag "$TAG" --platform macos \
+            --directory "$directory"
+
+  windows:
+    runs-on: windows-latest
+    outputs:
+      proof: ${{ steps.attest.outputs.proof }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - name: Download Windows release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          python scripts/store-attestation-release.py fetch --tag $env:TAG --platform windows `
+            --directory "$env:RUNNER_TEMP/store-attestation"
+      - id: attest
+        name: Verify Authenticode and record verified assets
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $directory = Join-Path $env:RUNNER_TEMP 'store-attestation'
+          $installers = @(Get-ChildItem -LiteralPath (Join-Path $directory 'native') -File)
+          if ($installers.Count -eq 0) { throw 'No Windows installers found' }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PUBLISHER)) { throw 'Expected Windows publisher is not configured' }
+          # Same check as the release build: valid Authenticode from the expected publisher, matching version.
+          & ./scripts/verify-platform-windows.ps1 -ExpectedPublisher $env:WINDOWS_PUBLISHER `
+            -ExpectedVersion $env:TAG.Substring(1) -ArtifactPath @($installers.FullName)
+          if (-not $?) { throw 'Windows platform verification failed' }
+          python scripts/store-attestation-release.py emit --tag $env:TAG --platform windows --directory $directory
+
+  sign_and_upload:
+    needs: [macos, windows]
+    if: ${{ !cancelled() && (needs.macos.result == 'success' || needs.windows.result == 'success') }}
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    permissions:
+      contents: write
+    concurrency:
+      group: store-attestation-${{ inputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Stage attestations for the current release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_RELEASE_ID: ${{ inputs.release_id }}
+          REPLACE: ${{ inputs.ersetzen }}
+          MACOS_PROOF: ${{ needs.macos.result == 'success' && needs.macos.outputs.proof || '' }}
+          WINDOWS_PROOF: ${{ needs.windows.result == 'success' && needs.windows.outputs.proof || '' }}
+        run: |
+          options=()
+          if [[ "$REPLACE" == true ]]; then options+=(--replace); fi
+          python3 scripts/store-attestation-release.py stage --tag "$TAG" \
+            --directory "$RUNNER_TEMP/store-attestation" "${options[@]}"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Install Tauri signer and Minisign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          npm install --prefix "$RUNNER_TEMP/attestation-signer" \
+            --ignore-scripts --no-audit --no-fund @tauri-apps/cli@2.11.2
+      - name: Sign attestations with the updater key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo "::error::Updater signing key is not configured"
+            exit 1
+          fi
+          signer="$RUNNER_TEMP/attestation-signer/node_modules/.bin/tauri"
+          for document in "$RUNNER_TEMP"/store-attestation/attest-*.json; do
+            if ! "$signer" signer sign "$document" >/dev/null 2>&1; then
+              echo "::error::Tauri could not sign the attestation"
+              exit 1
+            fi
+          done
+      - name: Verify signatures and upload attestation pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_RELEASE_ID: ${{ inputs.release_id }}
+          REPLACE: ${{ inputs.ersetzen }}
+          MACOS_PROOF: ${{ needs.macos.result == 'success' && needs.macos.outputs.proof || '' }}
+          WINDOWS_PROOF: ${{ needs.windows.result == 'success' && needs.windows.outputs.proof || '' }}
+        run: |
+          options=()
+          if [[ "$REPLACE" == true ]]; then options+=(--replace); fi
+          python3 scripts/store-attestation-release.py publish --tag "$TAG" \
+            --directory "$RUNNER_TEMP/store-attestation" "${options[@]}"
