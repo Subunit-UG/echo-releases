@@ -262,3 +262,15 @@ jobs:
           bash scripts/run-confidential.sh python3 scripts/held-stable.py publish --repo "$REPO" --release-id "$RELEASE_ID" \
             --source-commit "$SOURCE_COMMIT" --tag "$TAG" --receipt-sha256 "$RECEIPT_SHA256" \
             --config _source/src-tauri/tauri.conf.json --directory "${RUNNER_TEMP}/held-stable-publish"
+
+  attest:
+    needs: publish
+    uses: ./.github/workflows/store-attestation.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ inputs.release_tag }}
+      release_id: ${{ inputs.release_id }}
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

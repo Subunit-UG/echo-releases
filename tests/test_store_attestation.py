@@ -1,0 +1,280 @@
+import argparse
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+WORKFLOWS = ROOT / ".github" / "workflows"
+sys.path.insert(0, str(SCRIPTS))
+import store_attestation as attest
+
+spec = importlib.util.spec_from_file_location("attestation_release", SCRIPTS / "store-attestation-release.py")
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+VERSION = "0.6.115"
+TAG = f"v{VERSION}"
+
+
+class StoreAttestationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.dmg = self.directory / "echo.dmg"
+        self.dmg.write_bytes(b"disk image")
+        (self.directory / "echo.app.tar.gz").write_bytes(b"app archive")
+        (self.directory / "echo-x64-setup.exe").write_bytes(b"NSIS installer")
+        (self.directory / "echo-arm64.msi").write_bytes(b"MSI installer")
+        (self.directory / "echo-x64-setup.exe.sig").write_bytes(b"excluded updater signature")
+
+    def test_build_and_verify_local_only_for_both_platforms(self):
+        for platform, expected in {
+            "macos": {"echo.dmg", "echo.app.tar.gz"},
+            "windows": {"echo-x64-setup.exe", "echo-arm64.msi"},
+        }.items():
+            path = self.directory / attest.document_name(platform, VERSION)
+            script = (sys.executable, str(SCRIPTS / "store_attestation.py"))
+            options = ("--platform", platform, "--version", VERSION, "--directory",
+                       str(self.directory), "--json", str(path))
+            denied = subprocess.run([*script, "build", *options], capture_output=True)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(path.exists())
+            subprocess.run([*script, "build", *options, "--verified-platform-trust"], check=True)
+            document = json.loads(path.read_bytes())
+            self.assertEqual({asset["name"] for asset in document["assets"]}, expected)
+            self.assertIs(document[attest.FLAGS[platform]], True)
+            for asset in document["assets"]:
+                payload = (self.directory / asset["name"]).read_bytes()
+                self.assertEqual((asset["size"], asset["sha256"]),
+                                 (len(payload), hashlib.sha256(payload).hexdigest()))
+            document["assets"].reverse()
+            path.write_text(json.dumps({key: document[key] for key in reversed(document)}))
+            subprocess.run([*script, "verify", *options], check=True)
+
+    def test_rejects_malformed_or_incomplete_contract(self):
+        mutations = {
+            "wrong size": lambda doc: doc["assets"][0].update(size=1),
+            "wrong hash": lambda doc: doc["assets"][0].update(sha256="0" * 64),
+            "uppercase hash": lambda doc: doc["assets"][0].update(sha256="A" * 64),
+            "missing notarized": lambda doc: doc.pop("notarized"),
+            "false notarized": lambda doc: doc.update(notarized=False),
+            "integer notarized": lambda doc: doc.update(notarized=1),
+            "duplicate name": lambda doc: doc["assets"].append(doc["assets"][0]),
+            "omitted native asset": lambda doc: doc["assets"].pop(),
+            "foreign platform asset": lambda doc: doc["assets"][0].update(name="other.msi"),
+            "non-UTC time": lambda doc: doc.update(timestamp="2026-12-06T12:00:00+01:00"),
+            "invalid calendar date": lambda doc: doc.update(timestamp="2026-02-31T12:00:00Z"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                document = attest.build("macos", VERSION, self.directory)
+                mutate(document)
+                attest.validate(document, "macos", VERSION, self.directory)
+        document = attest.build("macos", VERSION, self.directory)
+        self.dmg.unlink()
+        with self.assertRaisesRegex(ValueError, "differ"):
+            attest.validate(document, "macos", VERSION, self.directory)
+
+    def test_rejects_oversize_and_duplicate_json_fields(self):
+        for payload in (b" " * (attest.MAX_DOCUMENT + 1), b'{"assets":[],"assets":[]}'):
+            with self.assertRaises(ValueError):
+                attest.decode_document(payload)
+
+
+class ReleaseEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.args = argparse.Namespace(tag=TAG, directory=self.directory / "work", platform="windows",
+                                       repo="owner/repo", release_id="101", replace=False)
+        self.asset = "setup-x64-setup.exe"
+        self.payload = b"installer"
+        self.assets = {
+            self.asset: {"name": self.asset, "state": "uploaded", "id": 42, "size": len(self.payload),
+                         "digest": "sha256:" + hashlib.sha256(self.payload).hexdigest()},
+            "latest.json": {"name": "latest.json", "state": "uploaded", "id": 91, "size": 20},
+        }
+
+    def fake_gh(self, repo, route, *options, **kwargs):
+        self.assertEqual(repo, self.args.repo)
+        if route == f"releases/tags/{TAG}":
+            return json.dumps({"id": 101, "tag_name": TAG, "draft": False}).encode()
+        if route == "releases/101/assets?per_page=100":
+            self.assertEqual(options, ("--paginate", "--slurp"))
+            return json.dumps([[asset] for asset in self.assets.values()]).encode()
+        self.assertEqual(route, "releases/assets/42")
+        self.assertEqual(options, ("-H", "Accept: application/octet-stream"))
+        kwargs["stdout"].write(self.payload)
+
+    def emit(self):
+        output = self.directory / "output"
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+            release.emit(self.args)
+        return output.read_text().strip().removeprefix("proof=")
+
+    def test_snapshot_is_bound_to_verified_bytes_and_release_ids(self):
+        with patch.object(release, "gh", side_effect=self.fake_gh):
+            release.fetch(self.args)
+            self.assertEqual(list((self.args.directory / "native").iterdir()),
+                             [self.args.directory / "native" / self.asset])
+            encoded = self.emit()
+            with patch.dict(os.environ, {"WINDOWS_PROOF": encoded}, clear=True):
+                _, _, docs = release.prepared_release(self.args)
+                self.assertEqual(set(docs), {attest.document_name("windows", VERSION)})
+                self.assets[self.asset]["id"] = 43
+                with self.assertRaisesRegex(ValueError, "inventory changed"):
+                    release.prepared_release(self.args)
+            native = self.args.directory / "native" / self.asset
+            native.write_bytes(b"x" * len(self.payload))
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                self.emit()
+
+    def test_publish_requires_explicit_replacement_and_preserves_other_platform(self):
+        with patch.object(release, "gh", side_effect=self.fake_gh):
+            release.fetch(self.args)
+        encoded = self.emit()
+        doc = attest.document_name("windows", VERSION)
+        signature = f"{doc}.sig"
+        other = attest.document_name("macos", VERSION)
+        old = {name: {"name": name, "id": asset_id, "size": 1, "state": "uploaded"}
+               for asset_id, name in enumerate((doc, signature, other), 200)}
+        self.assets.update(old)
+
+        calls = []
+
+        def fake_publish_gh(repo, route, *options, **kwargs):
+            if options == ("--method", "DELETE"):
+                name = next(name for name, asset in self.assets.items()
+                            if route == f"releases/assets/{asset['id']}")
+                calls.append(("delete", name))
+                del self.assets[name]
+                return b""
+            return self.fake_gh(repo, route, *options, **kwargs)
+
+        def fake_upload(command, **kwargs):
+            _, uploader, repo, target, name, path = command
+            self.assertEqual((Path(uploader).name, repo, target), ("upload-release-asset.py", "owner/repo", "101"))
+            calls.append(("upload", name))
+            asset_id = 300 + len(calls)
+            self.assets[name] = {"name": name, "id": asset_id, "size": Path(path).stat().st_size,
+                                 "state": "uploaded"}
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"id": asset_id}).encode())
+
+        with patch.dict(os.environ, {"WINDOWS_PROOF": encoded}, clear=True), \
+                patch.object(release, "gh", side_effect=fake_publish_gh), \
+                patch.object(release.subprocess, "run", side_effect=fake_upload), \
+                patch.object(release, "verify_signatures") as verify:
+            with self.assertRaisesRegex(ValueError, "enable ersetzen"):
+                release.publish(self.args)
+            verify.assert_not_called()
+            self.assertEqual(calls, [])
+            self.args.replace = True
+            stage = self.directory / "stage"
+            self.args.directory = stage
+            release.stage(self.args)
+            (stage / signature).write_bytes(b"signature placeholder")
+            verify.side_effect = ValueError("invalid signature")
+            with self.assertRaisesRegex(ValueError, "invalid signature"):
+                release.publish(self.args)
+            self.assertEqual(calls, [])
+            verify.side_effect = None
+            release.publish(self.args)
+        self.assertEqual(calls, [("delete", doc), ("delete", signature),
+                                 ("upload", signature), ("upload", doc)])
+        self.assertEqual(self.assets[other], old[other])
+
+    @unittest.skipUnless(shutil.which("minisign"), "minisign executable required")
+    def test_signature_rejected_on_changed_document_or_trusted_filename(self):
+        public = self.directory / "fixture.pub"
+        private = self.directory / "fixture.key"
+        config = self.directory / "tauri.conf.json"
+        path = self.directory / attest.document_name("windows", VERSION)
+        path.write_bytes(b"attestation bytes")
+        raw_signature = self.directory / "signature.minisig"
+        signature = path.with_suffix(".json.sig")
+        subprocess.run(["minisign", "-G", "-W", "-p", str(public), "-s", str(private)],
+                       capture_output=True, check=True)
+        config.write_text(json.dumps({"plugins": {"updater": {
+            "pubkey": base64.b64encode(public.read_bytes()).decode(),
+        }}}))
+        subprocess.run(["minisign", "-S", "-s", str(private), "-m", str(path), "-x", str(raw_signature),
+                        "-t", f"timestamp:1720000000\tfile:{path.name}"], capture_output=True, check=True)
+        signature.write_bytes(base64.b64encode(raw_signature.read_bytes()))
+        release.verify_signatures(self.directory, {path.name: path.read_bytes()}, config)
+        path.write_bytes(b"changed")
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.verify_signatures(self.directory, {path.name: path.read_bytes()}, config)
+        altered = path.with_name("attest-windows-0.6.116.json")
+        altered.write_bytes(path.read_bytes())
+        altered.with_suffix(".json.sig").write_bytes(signature.read_bytes())
+        with self.assertRaisesRegex(ValueError, "signed filename mismatch"):
+            release.verify_signatures(self.directory, {altered.name: altered.read_bytes()}, config)
+
+
+class AttestationWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.workflow = (WORKFLOWS / "store-attestation.yml").read_text()
+        self.header, jobs = self.workflow.split("\njobs:\n")
+        chunks = re.split(r"^  ([a-z_]+):\n", jobs, flags=re.MULTILINE)
+        self.jobs = dict(zip(chunks[1::2], chunks[2::2]))
+
+    def test_triggers_permissions_secrets_and_pins(self):
+        self.assertRegex(self.header, r"(?m)^  workflow_dispatch:$")
+        self.assertRegex(self.header, r"(?m)^  workflow_call:$")
+        self.assertEqual(self.header.count("      tag:\n"), 2)
+        self.assertEqual(self.header.count("        default: false\n"), 2)
+        self.assertIn("\npermissions:\n  contents: read\n", self.header)
+        self.assertEqual(set(self.jobs), {"macos", "windows", "sign_and_upload"})
+        for platform in ("macos", "windows"):
+            self.assertNotIn("permissions:", self.jobs[platform])
+            self.assertNotIn("secrets.", self.jobs[platform])
+        signer = self.jobs["sign_and_upload"]
+        self.assertIn("permissions:\n      contents: write\n", signer)
+        self.assertIn("environment: release-signing", signer)
+        self.assertEqual(self.workflow.count("contents: write"), 1)
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", signer),
+                         ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"])
+        self.assertEqual(self.workflow.count("secrets."), 2)
+        self.assertIn('"$signer" signer sign "$document" >/dev/null 2>&1', signer)
+        existing = {match for path in WORKFLOWS.glob("*.yml") if path.name != "store-attestation.yml"
+                    for match in re.findall(r"uses:\s*(\S+)", path.read_text())}
+        for action in re.findall(r"uses:\s*(\S+)", self.workflow):
+            self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
+            self.assertIn(action, existing)
+
+    def test_native_checks_precede_evidence_and_stable_follows_publish(self):
+        for platform, verifier, runner in (
+            ("macos", "verify-platform-macos.sh", "macos-15"),
+            ("windows", "Get-AuthenticodeSignature", "windows-latest"),
+        ):
+            job = self.jobs[platform]
+            self.assertIn(f"runs-on: {runner}", job)
+            self.assertLess(job.index(" fetch "), job.index(verifier))
+            self.assertLess(job.index(verifier), job.index(" emit "))
+        self.assertIn("$signature.Status -ne 'Valid'", self.jobs["windows"])
+        signer = self.jobs["sign_and_upload"]
+        self.assertIn("needs: [macos, windows]", signer)
+        self.assertIn("!cancelled()", signer)
+        for platform in ("macos", "windows"):
+            self.assertIn(f"needs.{platform}.result == 'success' && needs.{platform}.outputs.proof", signer)
+        stable = (WORKFLOWS / "promote-stable.yml").read_text()
+        self.assertIn("  attest:\n    needs: publish\n    uses: ./.github/workflows/store-attestation.yml", stable)
+        self.assertIn("release_id: ${{ inputs.release_id }}", stable.split("  attest:\n")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

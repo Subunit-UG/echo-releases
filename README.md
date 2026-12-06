@@ -71,6 +71,19 @@ gates. It publishes the same files without rebuilding, replacing or uploading
 any assets. Create the matching private source tag only after published-release
 readback succeeds; the poller will then see the existing release and do nothing.
 
+### Store attestations
+
+The Store-Importer uses signed attestations for macOS and Windows downloads.
+After Stable publication, `store-attestation.yml` verifies every native asset
+and attaches an `attest-<platform>-<version>.json` and its `.sig` for each
+platform that passes. A failed platform verification fails the workflow.
+
+For an existing release, open **Actions → Store attestation → Run workflow**
+and enter its tag (for example `v0.6.115`). Enable `ersetzen` only to replace
+attestation assets for the platforms that pass. Signing uses the protected
+signing environment. When rotating the updater key, keep the public key in
+`scripts/store-attestation-tauri.conf.json` in sync with `tauri.conf.json`.
+
 ### Source commits must be on `main`
 
 `build.yml` builds only source commits that are part of the source repository's
