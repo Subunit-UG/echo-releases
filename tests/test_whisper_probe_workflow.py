@@ -48,6 +48,10 @@ def probe_errors(workflow: str) -> list[str]:
         errors.append("checkout must not persist credentials")
     if "binary contains SVE/SME instructions" not in workflow:
         errors.append("SVE/SME scan missing")
+    if "'-DGGML_OPENMP=OFF'" not in workflow:
+        errors.append("OpenMP must be off like in the app build")
+    if "binary imports DLLs a device may lack" not in workflow:
+        errors.append("DLL import check missing")
     return errors
 
 
@@ -67,6 +71,8 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "branch instead of commit": PROBE.replace("6fe718c31a45fe25151362a72ef041c3a1047cbd", "main", 1),
             "credentials kept": PROBE.replace("persist-credentials: false", "persist-credentials: true", 1),
             "no SVE scan": PROBE.replace("binary contains SVE/SME instructions", "skipped", 1),
+            "OpenMP on": PROBE.replace("'-DGGML_OPENMP=OFF'", "'-DGGML_OPENMP=ON'", 1),
+            "no DLL check": PROBE.replace("binary imports DLLs a device may lack", "skipped", 1),
             "private source": PROBE.replace("tools/whisper-probe -B build", "tools/whisper-probe -B build # echo-app", 1),
             "package manager": PROBE.replace("Expand-Archive -Path $ninjaZip", "choco install ninja -y\n          Expand-Archive -Path $ninjaZip", 1),
         }
