@@ -269,6 +269,8 @@ int main(int argc, char **argv) {
         std::printf("{\"event\":\"load\",\"ok\":false,\"device\":\"%s\"}\n", device.c_str());
         return 1;
     }
+    // Set only in builds with the probe-only decoder patch (see the workflow).
+    const char *decode_env = std::getenv("WHISPER_PROBE_DECODE_THREADS");
     // Opt the calling thread out of power throttling before the first graph;
     // ggml's worker threads do this themselves.
     const bool unthrottled = unthrottle && unthrottle_this_thread();
@@ -278,9 +280,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("{\"event\":\"load\",\"ok\":true,\"device\":\"%s\",\"flash_attn\":%s,\"language\":\"%s\",\"load_ms\":%.1f,\"hw_threads\":%u,"
-                "\"physical_cores\":%d,\"performance_cores\":%d,\"thread_rule\":\"%s\",\"unthrottled\":%s,\"system\":\"%s\"}\n",
+                "\"physical_cores\":%d,\"performance_cores\":%d,\"thread_rule\":\"%s\",\"unthrottled\":%s,\"decode_threads_env\":\"%s\",\"system\":\"%s\"}\n",
                 device.c_str(), flash ? "true" : "false", json_escape(language).c_str(), load_ms, std::thread::hardware_concurrency(),
                 cores.physical, cores.performance, json_escape(thread_rule).c_str(), unthrottled ? "true" : "false",
+                json_escape(decode_env ? decode_env : "").c_str(),
                 json_escape(whisper_print_system_info()).c_str());
     std::fflush(stdout);
 

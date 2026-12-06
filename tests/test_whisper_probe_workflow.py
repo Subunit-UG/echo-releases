@@ -67,6 +67,16 @@ def probe_errors(workflow: str) -> list[str]:
         errors.append("emulated CMake must be told the ARM64 target processor")
     if "ggml did not configure its ARM CPU backend" not in workflow:
         errors.append("ARM backend configure check missing")
+    if "whisper_probe_decode_threads" in workflow:
+        step = workflow.split("- name: Probe-only patch, decoder thread count", 1)
+        if len(step) != 2:
+            errors.append("decoder patch outside its own step")
+        else:
+            body = step[1].split("\n      - ", 1)[0]
+            if "if: matrix.patch == 'decode-threads'" not in body:
+                errors.append("decoder patch must be limited to its matrix entry")
+            if "if ($n -ne 2) { throw" not in body or "if ($after -ne 2) { throw" not in body:
+                errors.append("decoder patch must check its call count")
     return errors
 
 
@@ -98,6 +108,9 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "no ARM configure check": PROBE.replace("ggml did not configure its ARM CPU backend", "skipped", 1),
             "private source": PROBE.replace("tools/whisper-probe -B build", "tools/whisper-probe -B build # echo-app", 1),
             "package manager": PROBE.replace("Expand-Archive -Path $ninjaZip", "choco install ninja -y\n          Expand-Archive -Path $ninjaZip", 1),
+            "decoder patch everywhere": PROBE.replace("        if: matrix.patch == 'decode-threads'\n", "", 1),
+            "decoder patch count unchecked": PROBE.replace("if ($n -ne 2) { throw", "if ($n -lt 0) { throw", 1),
+            "decoder patch result unchecked": PROBE.replace("if ($after -ne 2) { throw", "if ($after -lt 0) { throw", 1),
         }
         for label, mutant in mutants.items():
             with self.subTest(mutation=label):
