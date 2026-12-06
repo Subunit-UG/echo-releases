@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       ersetzen:
-        description: Replace existing attestation assets
+        description: Replace existing attestations and DMG signatures
         default: false
         type: boolean
   workflow_call:
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - name: Stage attestations for the current release assets
+      - name: Stage attestations and verified DMGs
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -150,7 +150,8 @@ jobs:
           sudo apt-get install -y minisign
           npm install --prefix "$RUNNER_TEMP/attestation-signer" \
             --ignore-scripts --no-audit --no-fund @tauri-apps/cli@2.11.2
-      - name: Sign attestations with the updater key
+      - name: Sign attestations and DMGs with the updater key
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -159,14 +160,16 @@ jobs:
             echo "::error::Updater signing key is not configured"
             exit 1
           fi
+          shopt -s nullglob nocaseglob
+          directory="$RUNNER_TEMP/store-attestation"
           signer="$RUNNER_TEMP/attestation-signer/node_modules/.bin/tauri"
-          for document in "$RUNNER_TEMP"/store-attestation/attest-*.json; do
-            if ! "$signer" signer sign "$document" >/dev/null 2>&1; then
-              echo "::error::Tauri could not sign the attestation"
+          for file in "$directory"/attest-*.json "$directory"/dmgs/*.dmg; do
+            if ! "$signer" signer sign "$file" >/dev/null 2>&1; then
+              echo "::error::Tauri could not sign a staged file"
               exit 1
             fi
           done
-      - name: Verify signatures and upload attestation pairs
+      - name: Verify signatures and upload attestations and DMG signatures
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}

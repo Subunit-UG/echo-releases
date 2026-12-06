@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transfer native verification evidence between jobs and publish signed JSON."""
+"""Transfer native verification evidence and publish attestations and DMG signatures."""
 
 import argparse
 import base64
@@ -59,22 +59,23 @@ def native_inventory(assets, platform):
     return result
 
 
+def download_native(repo, path, asset):
+    with path.open("xb") as output:
+        gh(repo, f"releases/assets/{asset['id']}", "-H", "Accept: application/octet-stream",
+           stdout=output, timeout=600)
+    record = attest.file_record(path)
+    attest.require(record["size"] == asset["size"], f"download size mismatch: {path.name}")
+    attest.require(asset.get("digest") in (None, f"sha256:{record['sha256']}"),
+                   f"download digest mismatch: {path.name}")
+    return record
+
+
 def fetch(args):
     release_id, assets = inventory(args.repo, args.tag, args.release_id)
     native = native_inventory(assets, args.platform)
     directory = args.directory / "native"
     directory.mkdir(parents=True)
-    records = []
-    for name, asset in native.items():
-        path = directory / name
-        with path.open("xb") as output:
-            gh(args.repo, f"releases/assets/{asset['id']}", "-H", "Accept: application/octet-stream",
-               stdout=output, timeout=600)
-        record = attest.file_record(path)
-        attest.require(record["size"] == asset["size"], f"download size mismatch: {name}")
-        attest.require(asset["digest"] in (None, f"sha256:{record['sha256']}"),
-                       f"download digest mismatch: {name}")
-        records.append(record)
+    records = [download_native(args.repo, directory / name, asset) for name, asset in native.items()]
     proof = {"release_id": release_id, "native": native, "records": records}
     (args.directory / "snapshot.json").write_text(json.dumps(proof), encoding="utf-8")
 
@@ -93,6 +94,7 @@ def emit(args):
 
 def reviewed_documents(args, release_id, assets):
     documents = {}
+    dmgs = []
     for platform in PLATFORMS:
         payload = os.environ.get(f"{platform.upper()}_PROOF")
         if not payload:
@@ -107,47 +109,84 @@ def reviewed_documents(args, release_id, assets):
                        == {name: asset["size"] for name, asset in native.items()},
                        f"{platform} attestation does not cover the release inventory")
         for record in document["assets"]:
-            attest.require(native[record["name"]]["digest"] in (None, f"sha256:{record['sha256']}"),
-                           f"release digest mismatch: {record['name']}")
+            name = record["name"]
+            digest = native[name]["digest"]
+            is_dmg = platform == "macos" and name.lower().endswith(".dmg")
+            attest.require(digest == f"sha256:{record['sha256']}" or (digest is None and not is_dmg),
+                           f"release digest mismatch: {name}")
+            if is_dmg:
+                dmgs.append(record)
         documents[attest.document_name(platform, args.tag[1:])] = attest.encode_document(document)
     attest.require(documents, "no successful platform verification")
-    return documents
+    return documents, dmgs
 
 
 def prepared_release(args):
     release_id, assets = inventory(args.repo, args.tag, args.release_id)
     attest.require(args.replace or not any(name.lower().startswith("attest-") for name in assets),
                    "release already has attestation assets; enable ersetzen to replace")
-    return release_id, assets, reviewed_documents(args, release_id, assets)
+    documents, dmgs = reviewed_documents(args, release_id, assets)
+    dmg_signatures = {f"{record['name']}.sig".casefold() for record in dmgs}
+    attest.require(args.replace or dmg_signatures.isdisjoint(name.casefold() for name in assets),
+                   "release already has DMG signatures; enable ersetzen to replace")
+    return release_id, assets, documents, dmgs
 
 
 def stage(args):
-    _, _, documents = prepared_release(args)
-    args.directory.mkdir(parents=True)
+    _, assets, documents, dmgs = prepared_release(args)
+    dmg_directory = args.directory / "dmgs"
+    dmg_directory.mkdir(parents=True)
+    for record in dmgs:
+        name = record["name"]
+        downloaded = download_native(args.repo, dmg_directory / name, assets[name])
+        attest.require(downloaded == record, f"download differs from macOS attestation: {name}")
     for name, payload in documents.items():
         (args.directory / name).write_bytes(payload)
 
 
-def verify_signatures(directory, documents, config=SCRIPTS / "store-attestation-tauri.conf.json"):
+def verify_signatures(directory, documents, config=SCRIPTS / "store-attestation-tauri.conf.json", *, dmgs=()):
     spec = importlib.util.spec_from_file_location("updater_signatures", SCRIPTS / "verify-updater-signatures.py")
     updater = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(updater)
     public_key = directory / "updater.pub"
     public_key.write_bytes(updater.decode_public_key(config))
+    paths = []
     for name, payload in documents.items():
         path = directory / name
         attest.require(path.read_bytes() == payload, f"staged attestation changed: {name}")
-        signature = path.with_suffix(".json.sig")
-        decoded = path.with_suffix(".json.minisig")
-        decoded.write_bytes(updater.decode_signature(signature, name))
+        paths.append(path)
+    for record in dmgs:
+        path = directory / "dmgs" / record["name"]
+        attest.require(attest.file_record(path) == record, f"staged DMG changed: {path.name}")
+        paths.append(path)
+    for path in paths:
+        signature = path.with_name(f"{path.name}.sig")
+        decoded = path.with_name(f"{path.name}.minisig")
+        decoded.write_bytes(updater.decode_signature(signature, path.name))
         subprocess.run(["minisign", "-V", "-q", "-p", str(public_key), "-m", str(path),
                         "-x", str(decoded)], check=True)
 
 
 def publish(args):
-    release_id, assets, documents = prepared_release(args)
-    verify_signatures(args.directory, documents)
+    release_id, assets, documents, dmgs = prepared_release(args)
+    verify_signatures(args.directory, documents, dmgs=dmgs)
     uploaded = {}
+
+    def upload(path):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS / "upload-release-asset.py"), args.repo,
+             str(release_id), path.name, str(path)],
+            stdout=subprocess.PIPE, check=True,
+        )
+        uploaded[path.name] = (json.loads(result.stdout)["id"], path.stat().st_size)
+
+    for record in dmgs:
+        signature = f"{record['name']}.sig"
+        for name, asset in assets.items():
+            if name.casefold() == signature.casefold():
+                gh(args.repo, f"releases/assets/{asset['id']}", "--method", "DELETE")
+        upload(args.directory / "dmgs" / signature)
+
     for name in documents:
         signature = f"{name}.sig"
         # Remove the old JSON first and publish the new JSON only after its signature.
@@ -155,13 +194,7 @@ def publish(args):
             if filename in assets:
                 gh(args.repo, f"releases/assets/{assets[filename]['id']}", "--method", "DELETE")
         for filename in (signature, name):
-            path = args.directory / filename
-            result = subprocess.run(
-                [sys.executable, str(SCRIPTS / "upload-release-asset.py"), args.repo,
-                 str(release_id), filename, str(path)],
-                stdout=subprocess.PIPE, check=True,
-            )
-            uploaded[filename] = (json.loads(result.stdout)["id"], path.stat().st_size)
+            upload(args.directory / filename)
 
     _, final = inventory(args.repo, args.tag, str(release_id))
     reviewed_documents(args, release_id, final)
