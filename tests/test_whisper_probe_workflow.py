@@ -54,6 +54,11 @@ def probe_errors(workflow: str) -> list[str]:
         errors.append("DLL import check missing")
     if "armv8.2 dotprod/fp16 code missing" not in workflow:
         errors.append("dotprod/fp16 presence check missing")
+    allowed = re.findall(r"^\s*\$dispatched = '([^']*)'$", workflow, re.MULTILINE)
+    if allowed != ["msvcprt:vector_algorithms.obj"]:
+        errors.append("SVE exception must stay limited to the dispatched STL object")
+    if "if ($blocked.Count -ne 0) { throw \"binary contains SVE/SME instructions\" }" not in workflow:
+        errors.append("SVE hits outside the exception must fail")
     if "disassembly not recognised" not in workflow:
         errors.append("scans need a control that they recognise instructions")
     if re.search(r"'\^\\s\+\[0-9a-f\]\+:", workflow):
@@ -85,6 +90,8 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "no DLL check": PROBE.replace("binary imports DLLs a device may lack", "skipped", 1),
             "no feature check": PROBE.replace("armv8.2 dotprod/fp16 code missing", "skipped", 1),
             "no scan control": PROBE.replace("disassembly not recognised", "skipped"),
+            "wider SVE exception": PROBE.replace("$dispatched = 'msvcprt:vector_algorithms.obj'", "$dispatched = 'msvcprt:*'", 1),
+            "SVE hits tolerated": PROBE.replace("if ($blocked.Count -ne 0) { throw", "if ($blocked.Count -gt 99) { throw", 1),
             "indentation required": PROBE.replace("'^\\s*[0-9a-f]+:\\s'", "'^\\s+[0-9a-f]+:\\s'", 1),
             "host processor": PROBE.replace("'-DCMAKE_SYSTEM_PROCESSOR=ARM64', ", "", 1),
             "processor without system name": PROBE.replace("'-DCMAKE_SYSTEM_NAME=Windows', ", "", 1),

@@ -206,24 +206,30 @@ jobs:
           function Find-Symbol([UInt64]$address) {
             $best = $null
             foreach ($s in $symbols) { if ($s.Address -le $address) { $best = $s } else { break } }
-            if ($best) { return "$($best.Name) [$($best.Object)]" }
-            return 'no symbol'
+            return $best
           }
+          # Only exception: the MSVC STL's vector algorithms. They keep their SVE
+          # code in noinline functions that run only after the Windows feature
+          # check (PF_ARM_SVE_INSTRUCTIONS_AVAILABLE, _Use_FEAT_SVE/_Use_FEAT_SVE2
+          # in stl/src/vector_algorithms.cpp). Any other or unknown origin fails.
+          $dispatched = 'msvcprt:vector_algorithms.obj'
           foreach ($line in $asm) {
             if ($line -match '^[0-9a-f]+ <(.+)>:$') { $label = $Matches[1]; continue }
             if ($line -notmatch '^\s*([0-9a-f]+):\s') { continue }
             $address = $Matches[1]
             $insn++
             if ($line -match '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b') {
-              $found += "$label :: $(Find-Symbol ([Convert]::ToUInt64($address, 16))) :: $($line.Trim())"
+              $symbol = Find-Symbol ([Convert]::ToUInt64($address, 16))
+              $object = if ($symbol) { $symbol.Object } else { 'unknown' }
+              $found += [pscustomobject]@{ Object = $object; Text = "$object :: $($symbol.Name) :: $($line.Trim())" }
             }
           }
           # A scan that recognises no instruction lines proves nothing.
           if ($insn -lt 10000) { throw "disassembly not recognised ($insn instruction lines)" }
-          $hits = $found.Count
-          "SVE/SME instructions: $hits (of $insn instructions)"
-          $found | Select-Object -First 40
-          if ($hits -ne 0) { throw "binary contains SVE/SME instructions" }
+          $blocked = @($found | Where-Object { $_.Object -ne $dispatched })
+          "SVE/SME instructions: $($found.Count) (of $insn instructions), outside the dispatched STL code: $($blocked.Count)"
+          $found | Select-Object -First 40 | ForEach-Object { $_.Text }
+          if ($blocked.Count -ne 0) { throw "binary contains SVE/SME instructions" }
 
       - name: Only DLLs every Windows on ARM device has
         shell: pwsh
