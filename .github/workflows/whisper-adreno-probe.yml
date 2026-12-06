@@ -156,9 +156,9 @@ jobs:
           switch ($env:ARCH) {
             'baseline' { }
             # The pinned x86_64 CMake runs emulated and reports the host as
-            # AMD64, so ggml would configure its x86 CPU backend. Name the
-            # target processor explicitly for the ARM kernels.
-            'v82' { $defs += @('-DCMAKE_SYSTEM_PROCESSOR=ARM64', '-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16') }
+            # AMD64, so ggml would configure its x86 CPU backend. CMake keeps
+            # an explicit processor only with an explicit system name.
+            'v82' { $defs += @('-DCMAKE_SYSTEM_NAME=Windows', '-DCMAKE_SYSTEM_PROCESSOR=ARM64', '-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16') }
             default { throw "unknown arch $env:ARCH" }
           }
           switch ($env:BACKEND) {
