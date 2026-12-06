@@ -151,7 +151,9 @@ jobs:
             '-DGGML_CPU_REPACK=OFF',
             # whisper-rs-sys turns OpenMP off unless its `openmp` feature is set;
             # the app does not set it, and devices lack the OpenMP runtime DLL.
-            '-DGGML_OPENMP=OFF'
+            '-DGGML_OPENMP=OFF',
+            # Linker map: lets the instruction scans name the symbol and object of a hit.
+            "-DCMAKE_EXE_LINKER_FLAGS=/MAP:$env:GITHUB_WORKSPACE\build\whisper-probe.map"
           )
           switch ($env:ARCH) {
             'baseline' { }
@@ -190,12 +192,30 @@ jobs:
           $label = ''
           $found = @()
           $insn = 0
+          # Symbols from the linker map (address, name, object), sorted by address.
+          $list = [System.Collections.Generic.List[object]]::new()
+          if (Test-Path build\whisper-probe.map) {
+            foreach ($m in [System.IO.File]::ReadLines("$PWD\build\whisper-probe.map")) {
+              if ($m -match '^\s*[0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s+(?:f\s+)?(?:i\s+)?(\S+)\s*$') {
+                $list.Add([pscustomobject]@{ Address = [Convert]::ToUInt64($Matches[2], 16); Name = $Matches[1]; Object = $Matches[3] })
+              }
+            }
+          }
+          $symbols = @($list | Sort-Object Address)
+          "map symbols: $($symbols.Count)"
+          function Find-Symbol([UInt64]$address) {
+            $best = $null
+            foreach ($s in $symbols) { if ($s.Address -le $address) { $best = $s } else { break } }
+            if ($best) { return "$($best.Name) [$($best.Object)]" }
+            return 'no symbol'
+          }
           foreach ($line in $asm) {
             if ($line -match '^[0-9a-f]+ <(.+)>:$') { $label = $Matches[1]; continue }
-            if ($line -notmatch '^\s*[0-9a-f]+:\s') { continue }
+            if ($line -notmatch '^\s*([0-9a-f]+):\s') { continue }
+            $address = $Matches[1]
             $insn++
             if ($line -match '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b') {
-              $found += "$label :: $($line.Trim())"
+              $found += "$label :: $(Find-Symbol ([Convert]::ToUInt64($address, 16))) :: $($line.Trim())"
             }
           }
           # A scan that recognises no instruction lines proves nothing.
