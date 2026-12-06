@@ -1785,8 +1785,8 @@ LOCAL_ENGINE_ACCELERATED = {
 # contract fails once the review date has passed.
 LOCAL_ENGINE_CPU_EXCEPTIONS = {
     "windows-11-arm": {
-        "reason": "Vulkan on Snapdragon X (Adreno) is not verified for whisper.cpp yet",
-        "retire_when": "a GPU build is measured on a Windows ARM device and ships",
+        "reason": "measured on Snapdragon X: Vulkan is slower than the CPU and changes the text, OpenCL changes the text",
+        "retire_when": "a GPU backend is faster than the CPU on a Windows ARM device with identical text",
         "review_by": "2027-01-15",
     },
 }
@@ -1920,6 +1920,89 @@ class LocalEngineAccelerationContract(unittest.TestCase):
             cargo_args("--target=aarch64-apple-darwin -F local-whisper,other"),
             ("aarch64-apple-darwin", {"local-whisper", "other"}),
         )
+
+
+
+WINDOWS_ARM_ENV = (
+    '"CMAKE_SYSTEM_NAME=Windows" | Out-File -FilePath $env:GITHUB_ENV -Append',
+    '"CMAKE_SYSTEM_PROCESSOR=ARM64" | Out-File -FilePath $env:GITHUB_ENV -Append',
+    '"GGML_NATIVE=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append',
+    '"GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" | Out-File -FilePath $env:GITHUB_ENV -Append',
+)
+
+
+def windows_arm_kernel_errors(workflow: str) -> list[str]:
+    errors: list[str] = []
+    step = workflow.split("- name: ARM64 LLVM + CMake + Ninja (Windows ARM", 1)
+    if len(step) != 2:
+        return ["Windows ARM toolchain step missing"]
+    body = step[1].split("\n      - ", 1)[0]
+    for line in WINDOWS_ARM_ENV:
+        if line not in body:
+            errors.append(f"Windows ARM env missing: {line.split('|')[0].strip()}")
+    scan = workflow.split("- name: Windows ARM app has ARM kernels and no SVE", 1)
+    if len(scan) != 2:
+        return errors + ["Windows ARM instruction scan missing"]
+    scan_body = scan[1].split("\n      - ", 1)[0]
+    for needed in (
+        "if: matrix.platform == 'windows-11-arm'",
+        'throw "disassembly not recognised"',
+        "throw \"Windows ARM app lacks ggml's ARM kernels\"",
+        'throw "Windows ARM app contains SVE/SME instructions"',
+    ):
+        if needed not in scan_body:
+            errors.append(f"Windows ARM scan lacks: {needed}")
+    if workflow.index("- name: Windows ARM app has ARM kernels and no SVE") < workflow.index("confidential-tauri"):
+        errors.append("scan must run after the app build")
+    return errors
+
+
+def scan_pattern(workflow: str, variable: str) -> re.Pattern[str]:
+    line = next(l for l in workflow.splitlines() if l.strip().startswith(f"${variable} = @("))
+    return re.compile(re.search(r"'([^']+)'", line).group(1))
+
+
+class WindowsArmKernelContract(unittest.TestCase):
+    def test_release_build_configures_and_checks_arm_kernels(self) -> None:
+        self.assertEqual(windows_arm_kernel_errors(WORKFLOW), [])
+
+    def test_contract_rejects_each_mutation(self) -> None:
+        mutants = {
+            "host processor": WORKFLOW.replace(WINDOWS_ARM_ENV[1], "", 1),
+            "no system name": WORKFLOW.replace(WINDOWS_ARM_ENV[0], "", 1),
+            "native detection": WORKFLOW.replace(WINDOWS_ARM_ENV[2], "", 1),
+            "no arch": WORKFLOW.replace(WINDOWS_ARM_ENV[3], "", 1),
+            "no scan": WORKFLOW.replace("- name: Windows ARM app has ARM kernels and no SVE", "- name: skipped", 1),
+            "kernels tolerated": WORKFLOW.replace("throw \"Windows ARM app lacks ggml's ARM kernels\"", "'ok'", 1),
+            "SVE tolerated": WORKFLOW.replace('throw "Windows ARM app contains SVE/SME instructions"', "'ok'", 1),
+            "no control": WORKFLOW.replace('throw "disassembly not recognised"', "'ok'", 1),
+        }
+        for label, mutant in mutants.items():
+            with self.subTest(mutation=label):
+                self.assertNotEqual(mutant, WORKFLOW)
+                self.assertTrue(windows_arm_kernel_errors(mutant))
+
+    def test_scan_patterns_match_real_objdump_lines(self) -> None:
+        insn = re.compile(r"^\s*[0-9a-f]+:\s")
+        cases = {
+            "sdot": ["140001000: 4e829485     \tsdot\tv5.4s, v4.16b, v2.16b", "10005f12c: 4e829485    \tsdot.4s\tv5, v4, v2"],
+            "fp16": ["140001004: 4e420c20     \tfmla\tv0.8h, v1.8h, v2.8h", "10005f130: 4e420c20    \tfmla.8h\tv0, v1, v2"],
+            "f32": ["140001008: 4e22cc20     \tfmla\tv0.4s, v1.4s, v2.4s", "   1400: 4e22cc20 \tfmla.4s\tv0, v1, v2"],
+            "sve": ["14000100c: 04bf5028     \trdvl\tx8, #1", "14000100c: 2518e3e0     \tptrue\tp0.b"],
+        }
+        for key, lines in cases.items():
+            pattern = scan_pattern(WORKFLOW, key)
+            for line in lines:
+                with self.subTest(pattern=key, line=line):
+                    self.assertTrue(insn.search(line))
+                    self.assertTrue(pattern.search(line))
+            for other, other_lines in cases.items():
+                if other == key:
+                    continue
+                for line in other_lines:
+                    with self.subTest(pattern=key, negative=line):
+                        self.assertIsNone(pattern.search(line))
+        self.assertIsNone(insn.search("0000000140001000 <ggml_vec_dot_f16>:"))
 
 
 if __name__ == "__main__":

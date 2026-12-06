@@ -503,6 +503,16 @@ jobs:
           "CXXFLAGS=/EHsc" | Out-File -FilePath $env:GITHUB_ENV -Append
           "GGML_CPU_AARCH64=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
           "GGML_CPU_REPACK=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # whisper-rs-sys passes CMAKE_*/GGML_* variables to its CMake run only.
+          # The emulated x86_64 CMake reports the host as AMD64, so ggml would
+          # configure its x86 CPU backend and drop every ARM kernel. Name the
+          # target explicitly (CMake keeps the processor only with a system
+          # name) and build for armv8.2 with dot product and FP16, which every
+          # Windows on ARM chip since the 8cx (Cortex-A76) has. No SVE.
+          "CMAKE_SYSTEM_NAME=Windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CMAKE_SYSTEM_PROCESSOR=ARM64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "GGML_NATIVE=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: MSVC env for clang-cl (Windows ARM — INCLUDE/LIB for the ARM64 MSVC CRT)
         if: matrix.platform == 'windows-11-arm'
@@ -814,6 +824,28 @@ jobs:
           releaseDraft: true
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           args: ${{ matrix.args }}${{ steps.windows-signing.outputs.args && format(' {0}', steps.windows-signing.outputs.args) || '' }}
+
+      # The Windows on ARM app must carry ggml's ARM kernels (dot product and
+      # FP16 vector code) and no SVE/SME, which Snapdragon X lacks. Counts only;
+      # a scan that recognises no instructions fails as well.
+      - name: Windows ARM app has ARM kernels and no SVE
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $exe = 'src-tauri\target\release\echo.exe'
+          if (-not (Test-Path $exe)) { throw "echo.exe missing" }
+          $asm = & llvm-objdump -d --mattr=+v8.2a,+dotprod,+fullfp16,+sve,+sve2,+sme $exe
+          if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
+          $lines = @($asm | Where-Object { $_ -match '^\s*[0-9a-f]+:\s' })
+          $insn = $lines.Count
+          $f32 = @($lines | Select-String -Pattern '\bfml[as](\.4s|\s+v[0-9]+\.4s)').Count
+          $sdot = @($lines | Select-String -Pattern '\b[su]dot\b').Count
+          $fp16 = @($lines | Select-String -Pattern '\bfml[as](\.8h|\s+v[0-9]+\.8h)').Count
+          $sve = @($lines | Select-String -Pattern '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b').Count
+          "instructions: $insn, NEON f32 multiply-add (control): $f32, dot product: $sdot, FP16 vector multiply-add: $fp16, SVE/SME: $sve"
+          if ($insn -lt 100000 -or $f32 -eq 0) { throw "disassembly not recognised" }
+          if ($sdot -eq 0 -or $fp16 -eq 0) { throw "Windows ARM app lacks ggml's ARM kernels" }
+          if ($sve -ne 0) { throw "Windows ARM app contains SVE/SME instructions" }
 
       # Public, fixed-format facts written by scripts/sign-windows.ps1 per signed
       # file; shown even when the confidential build step failed.
