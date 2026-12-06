@@ -259,13 +259,18 @@ class AttestationWorkflowTests(unittest.TestCase):
     def test_native_checks_precede_evidence_and_stable_follows_publish(self):
         for platform, verifier, runner in (
             ("macos", "verify-platform-macos.sh", "macos-15"),
-            ("windows", "Get-AuthenticodeSignature", "windows-latest"),
+            ("windows", "verify-platform-windows.ps1", "windows-latest"),
         ):
             job = self.jobs[platform]
             self.assertIn(f"runs-on: {runner}", job)
             self.assertLess(job.index(" fetch "), job.index(verifier))
             self.assertLess(job.index(verifier), job.index(" emit "))
-        self.assertIn("$signature.Status -ne 'Valid'", self.jobs["windows"])
+        # A valid signature alone is not enough: the publisher must be the expected one.
+        windows = self.jobs["windows"]
+        self.assertIn("WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}", windows)
+        self.assertIn("-ExpectedPublisher $env:WINDOWS_PUBLISHER", windows)
+        self.assertIn("IsNullOrWhiteSpace($env:WINDOWS_PUBLISHER)", windows)
+        self.assertNotIn("Get-AuthenticodeSignature", windows)
         signer = self.jobs["sign_and_upload"]
         self.assertIn("needs: [macos, windows]", signer)
         self.assertIn("!cancelled()", signer)

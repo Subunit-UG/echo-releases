@@ -100,17 +100,17 @@ jobs:
         shell: pwsh
         env:
           TAG: ${{ inputs.tag }}
+          WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
         run: |
           $ErrorActionPreference = 'Stop'
           $directory = Join-Path $env:RUNNER_TEMP 'store-attestation'
           $installers = @(Get-ChildItem -LiteralPath (Join-Path $directory 'native') -File)
           if ($installers.Count -eq 0) { throw 'No Windows installers found' }
-          foreach ($installer in $installers) {
-            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
-            if ($signature.Status -ne 'Valid') {
-              throw "Authenticode verification failed for $($installer.Name): $($signature.Status)"
-            }
-          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_PUBLISHER)) { throw 'Expected Windows publisher is not configured' }
+          # Same check as the release build: valid Authenticode from the expected publisher, matching version.
+          & ./scripts/verify-platform-windows.ps1 -ExpectedPublisher $env:WINDOWS_PUBLISHER `
+            -ExpectedVersion $env:TAG.Substring(1) -ArtifactPath @($installers.FullName)
+          if (-not $?) { throw 'Windows platform verification failed' }
           python scripts/store-attestation-release.py emit --tag $env:TAG --platform windows --directory $directory
 
   sign_and_upload:
