@@ -31,6 +31,7 @@ ON_MAIN = ROOT / "scripts" / "require-source-on-main.sh"
 MACOS_VERIFIER = ROOT / "scripts" / "verify-platform-macos.sh"
 MACOS_ARCHIVE_VALIDATOR = ROOT / "scripts" / "validate-macos-app-archive.py"
 WINDOWS_VERIFIER = ROOT / "scripts" / "verify-platform-windows.ps1"
+POWERSHELL_SCRIPTS = sorted(path for path in ROOT.rglob("*.ps1") if ".git" not in path.parts)
 RELEASE_ASSETS = ROOT / "scripts" / "release-assets.sh"
 UPDATER_VERIFIER = ROOT / "scripts" / "verify-updater-signatures.py"
 ASSET_UPLOADER = ROOT / "scripts" / "upload-release-asset.py"
@@ -884,6 +885,39 @@ class PlatformVerifierContract(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_powershell_entrypoints_parse_without_errors(self) -> None:
+        pwsh = shutil.which("pwsh")
+        if pwsh is None:
+            if os.environ.get("CI"):
+                self.fail("pwsh is required in CI to parse the PowerShell scripts")
+            self.skipTest("pwsh is not installed")
+        command = (
+            "$tokens = $null; $errors = $null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile($env:PS_SCRIPT, [ref]$tokens, [ref]$errors)"
+            " | Out-Null; foreach ($e in $errors) { [Console]::Error.WriteLine($e.Message) }; exit $errors.Count"
+        )
+        for script in POWERSHELL_SCRIPTS:
+            with self.subTest(script=script.name):
+                result = subprocess.run(
+                    [pwsh, "-NoProfile", "-NonInteractive", "-Command", command],
+                    cwd=ROOT,
+                    env={**os.environ, "PS_SCRIPT": str(script)},
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_powershell_strings_use_only_scope_qualified_variables(self) -> None:
+        # "$name:" parses as a drive or scope reference; any other prefix is a parser error.
+        allowed = {"env", "script", "global", "local", "private", "using", "variable", "function"}
+        self.assertTrue(POWERSHELL_SCRIPTS)
+        for script in POWERSHELL_SCRIPTS:
+            for number, line in enumerate(script.read_text(encoding="utf-8").splitlines(), 1):
+                for match in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*):(?!:)", line):
+                    with self.subTest(script=script.name, line=number):
+                        self.assertIn(match.group(1).lower(), allowed, line.strip())
 
     def test_macos_verifier_checks_both_shipped_containers_fail_closed(self) -> None:
         script = MACOS_VERIFIER.read_text(encoding="utf-8")

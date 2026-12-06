@@ -86,17 +86,17 @@ foreach ($path in $ArtifactPath) {
         throw "no signer certificate found for $resolved"
     }
     if ($signature.SignerCertificate.Subject -cne $ExpectedPublisher) {
-        throw "unexpected publisher for $resolved: $($signature.SignerCertificate.Subject)"
+        throw "unexpected publisher for ${resolved}: $($signature.SignerCertificate.Subject)"
     }
     if (-not $signature.TimeStamperCertificate) {
         throw "no trusted timestamp certificate found for $resolved"
     }
     $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($resolved)
     if ($versionInfo.ProductVersion -cne $ExpectedVersion) {
-        throw "unexpected ProductVersion for $resolved: $($versionInfo.ProductVersion)"
+        throw "unexpected ProductVersion for ${resolved}: $($versionInfo.ProductVersion)"
     }
     if ($versionInfo.FileVersion -cne $ExpectedVersion) {
-        throw "unexpected FileVersion for $resolved: $($versionInfo.FileVersion)"
+        throw "unexpected FileVersion for ${resolved}: $($versionInfo.FileVersion)"
     }
 
     $hash = Get-FileHash -LiteralPath $resolved -Algorithm SHA256
