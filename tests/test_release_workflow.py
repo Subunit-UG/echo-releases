@@ -1945,7 +1945,7 @@ def windows_arm_kernel_errors(workflow: str) -> list[str]:
         return errors + ["Windows ARM instruction scan missing"]
     scan_body = scan[1].split("\n      - ", 1)[0]
     for needed in (
-        "if: matrix.platform == 'windows-11-arm'",
+        "if: runner.os == 'Windows' && runner.arch == 'ARM64'",
         'throw "disassembly not recognised"',
         "throw \"Windows ARM app lacks ggml's ARM kernels\"",
         'throw "Windows ARM app contains SVE/SME instructions"',

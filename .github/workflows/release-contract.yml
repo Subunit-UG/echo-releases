@@ -191,6 +191,16 @@ jobs:
           "CXXFLAGS=/EHsc" | Out-File -FilePath $env:GITHUB_ENV -Append
           "GGML_CPU_AARCH64=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
           "GGML_CPU_REPACK=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # whisper-rs-sys passes CMAKE_*/GGML_* variables to its CMake run only.
+          # The emulated x86_64 CMake reports the host as AMD64, so ggml would
+          # configure its x86 CPU backend and drop every ARM kernel. Name the
+          # target explicitly (CMake keeps the processor only with a system
+          # name) and build for armv8.2 with dot product and FP16, which every
+          # Windows on ARM chip since the 8cx (Cortex-A76) has. No SVE.
+          "CMAKE_SYSTEM_NAME=Windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CMAKE_SYSTEM_PROCESSOR=ARM64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "GGML_NATIVE=OFF" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "GGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: MSVC env for clang-cl (Windows ARM — INCLUDE/LIB for the ARM64 MSVC CRT)
         if: matrix.platform == 'windows-11-arm'

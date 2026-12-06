@@ -829,7 +829,7 @@ jobs:
       # FP16 vector code) and no SVE/SME, which Snapdragon X lacks. Counts only;
       # a scan that recognises no instructions fails as well.
       - name: Windows ARM app has ARM kernels and no SVE
-        if: matrix.platform == 'windows-11-arm'
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
         shell: pwsh
         run: |
           $exe = 'src-tauri\target\release\echo.exe'
