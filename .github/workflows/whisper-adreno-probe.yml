@@ -23,7 +23,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        backend: [cpu, vulkan, opencl]
+        # baseline: the app's current Windows ARM flags (native detection,
+        # which clang-cl cannot do, so only NEON is used).
+        # v82: explicit armv8.2-a+dotprod+fp16, which every Windows on ARM
+        # chip since the Snapdragon 8cx (Cortex-A76) supports.
+        include:
+          - { backend: cpu, arch: baseline }
+          - { backend: cpu, arch: v82 }
+          - { backend: vulkan, arch: v82 }
+          - { backend: opencl, arch: v82 }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -125,10 +133,11 @@ jobs:
           if (-not (Test-Path "$prefix\lib\OpenCL.lib")) { throw "OpenCL.lib missing" }
           "OPENCL_PREFIX=$prefix" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Build whisper-probe (${{ matrix.backend }})
+      - name: Build whisper-probe (${{ matrix.backend }}, ${{ matrix.arch }})
         shell: pwsh
         env:
           BACKEND: ${{ matrix.backend }}
+          ARCH: ${{ matrix.arch }}
         run: |
           # Same CPU options as the release build of the app on this runner.
           $defs = @(
@@ -144,6 +153,11 @@ jobs:
             # the app does not set it, and devices lack the OpenMP runtime DLL.
             '-DGGML_OPENMP=OFF'
           )
+          switch ($env:ARCH) {
+            'baseline' { }
+            'v82' { $defs += @('-DGGML_NATIVE=OFF', '-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16') }
+            default { throw "unknown arch $env:ARCH" }
+          }
           switch ($env:BACKEND) {
             'cpu' { }
             'vulkan' { $defs += '-DGGML_VULKAN=ON' }
@@ -191,12 +205,24 @@ jobs:
           $unexpected = @($imports | Where-Object { $_ -notlike 'api-ms-win-crt-*' -and $allowed -notcontains $_ })
           if ($imports.Count -eq 0 -or $unexpected.Count -ne 0) { throw "binary imports DLLs a device may lack: $($unexpected -join ', ')" }
 
+      - name: ARM dot product and FP16 vector code present (v82 only)
+        if: matrix.arch == 'v82'
+        shell: pwsh
+        run: |
+          $asm = & llvm-objdump -d --mattr=+v8.2a,+dotprod,+fullfp16 build\whisper-probe.exe
+          if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
+          $sdot = @($asm | Select-String -Pattern '^\s+[0-9a-f]+:\s.*\b[su]dot\b').Count
+          $fp16 = @($asm | Select-String -Pattern '^\s+[0-9a-f]+:\s.*\bfml[as]\s+v[0-9]+\.8h').Count
+          "dot product instructions: $sdot, FP16 vector multiply-add: $fp16"
+          if ($sdot -eq 0 -or $fp16 -eq 0) { throw "armv8.2 dotprod/fp16 code missing" }
+
       - name: Package
         shell: pwsh
         env:
           BACKEND: ${{ matrix.backend }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          $out = "dist\whisper-probe-winarm64-$env:BACKEND"
+          $out = "dist\whisper-probe-winarm64-$env:BACKEND-$env:ARCH"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item build\whisper-probe.exe $out\
           if ($env:BACKEND -eq 'opencl') { Copy-Item "$env:OPENCL_PREFIX\bin\OpenCL.dll" $out\ }
@@ -209,7 +235,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: whisper-probe-winarm64-${{ matrix.backend }}
-          path: dist/whisper-probe-winarm64-${{ matrix.backend }}
+          name: whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}
+          path: dist/whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}
           retention-days: 7
           if-no-files-found: error
