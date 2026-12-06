@@ -1,7 +1,9 @@
 // Times whisper.cpp transcriptions with the decoding parameters of the app's
 // local mode, so CPU and GPU backends can be compared on one device.
 //
-// Usage: whisper-probe <model.bin> <cpu|gpu> <warm-runs> [--flash] <audio.wav>...
+// Usage: whisper-probe <model.bin> <cpu|gpu> <warm-runs> [--flash] [--lang <code|auto>]
+//                      [--threads <1..64>] <audio.wav>...
+// Defaults: automatic language and whisper's thread default (min(4, cores)).
 // Audio: RIFF/WAVE, 16-bit PCM, mono, 16000 Hz.
 // Output: one JSON object per line on stdout; whisper.cpp logs go to stderr.
 
@@ -105,8 +107,8 @@ std::string json_escape(const std::string &text) {
 }
 
 // Mirrors the local mode: greedy, temperature fallback, no carried context,
-// anti-hallucination thresholds, automatic language, whisper's thread default.
-whisper_full_params app_params() {
+// anti-hallucination thresholds; language and threads as given (see Usage).
+whisper_full_params app_params(const char *language, int threads) {
     whisper_full_params p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     p.greedy.best_of = 1;
     p.print_special = false;
@@ -121,7 +123,10 @@ whisper_full_params app_params() {
     p.no_speech_thold = 0.6f;
     p.suppress_blank = true;
     p.suppress_nst = true;
-    p.language = "auto";
+    p.language = language;
+    if (threads > 0) {
+        p.n_threads = threads;
+    }
     return p;
 }
 
@@ -129,7 +134,7 @@ whisper_full_params app_params() {
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        std::fprintf(stderr, "usage: %s <model.bin> <cpu|gpu> <warm-runs> [--flash] <audio.wav>...\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <model.bin> <cpu|gpu> <warm-runs> [--flash] [--lang <code|auto>] [--threads <n>] <audio.wav>...\n", argv[0]);
         return 2;
     }
     const char *model = argv[1];
@@ -145,9 +150,31 @@ int main(int argc, char **argv) {
     }
     int first_audio = 4;
     bool flash = false;
-    if (std::strcmp(argv[4], "--flash") == 0) {
-        flash = true;
-        first_audio = 5;
+    std::string language = "auto";
+    int threads = 0;
+    while (first_audio < argc && std::strncmp(argv[first_audio], "--", 2) == 0) {
+        const std::string opt = argv[first_audio];
+        if (opt == "--flash") {
+            flash = true;
+            first_audio += 1;
+        } else if (opt == "--lang" && first_audio + 1 < argc) {
+            language = argv[first_audio + 1];
+            if (language != "auto" && whisper_lang_id(language.c_str()) < 0) {
+                std::fprintf(stderr, "unknown language %s\n", language.c_str());
+                return 2;
+            }
+            first_audio += 2;
+        } else if (opt == "--threads" && first_audio + 1 < argc) {
+            threads = std::atoi(argv[first_audio + 1]);
+            if (threads < 1 || threads > 64) {
+                std::fprintf(stderr, "threads must be 1..64\n");
+                return 2;
+            }
+            first_audio += 2;
+        } else {
+            std::fprintf(stderr, "unknown option %s\n", opt.c_str());
+            return 2;
+        }
     }
     if (first_audio >= argc) {
         std::fprintf(stderr, "no audio files given\n");
@@ -166,8 +193,8 @@ int main(int argc, char **argv) {
         std::printf("{\"event\":\"load\",\"ok\":false,\"device\":\"%s\"}\n", device.c_str());
         return 1;
     }
-    std::printf("{\"event\":\"load\",\"ok\":true,\"device\":\"%s\",\"flash_attn\":%s,\"load_ms\":%.1f,\"hw_threads\":%u,\"system\":\"%s\"}\n",
-                device.c_str(), flash ? "true" : "false", load_ms, std::thread::hardware_concurrency(),
+    std::printf("{\"event\":\"load\",\"ok\":true,\"device\":\"%s\",\"flash_attn\":%s,\"language\":\"%s\",\"load_ms\":%.1f,\"hw_threads\":%u,\"system\":\"%s\"}\n",
+                device.c_str(), flash ? "true" : "false", json_escape(language).c_str(), load_ms, std::thread::hardware_concurrency(),
                 json_escape(whisper_print_system_info()).c_str());
     std::fflush(stdout);
 
@@ -184,7 +211,7 @@ int main(int argc, char **argv) {
         const double audio_s = double(samples.size()) / WHISPER_SAMPLE_RATE;
         // Run 0 is the first (cold) transcription after loading; the rest are warm.
         for (int run = 0; run <= warm_runs; ++run) {
-            whisper_full_params params = app_params();
+            whisper_full_params params = app_params(language.c_str(), threads);
             const auto start = Clock::now();
             const int rc = whisper_full(ctx, params, samples.data(), int(samples.size()));
             const double ms = ms_since(start);
