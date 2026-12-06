@@ -32,6 +32,9 @@ jobs:
           - { backend: cpu, arch: v82 }
           - { backend: vulkan, arch: v82 }
           - { backend: opencl, arch: v82 }
+          # decode-threads: probe-only patch, decoder graphs take their thread
+          # count from WHISPER_PROBE_DECODE_THREADS (encoder keeps n_threads).
+          - { backend: cpu, arch: v82, patch: decode-threads }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -84,6 +87,36 @@ jobs:
           $src = "$env:RUNNER_TEMP\whisper-rs-sys-0.15.0\whisper.cpp"
           if (-not (Test-Path "$src\include\whisper.h")) { throw "whisper.cpp sources missing" }
           "WHISPER_SRC=$src" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Probe-only patch, decoder thread count (decode-threads only)
+        if: matrix.patch == 'decode-threads'
+        shell: pwsh
+        run: |
+          $f = "$env:WHISPER_SRC\src\whisper.cpp"
+          $s = [System.IO.File]::ReadAllText($f)
+          $call = 'whisper_decode_internal(*ctx, *state, state->batch, params.n_threads, false, params.abort_callback, params.abort_callback_user_data)'
+          $n = ([regex]::Matches($s, [regex]::Escape($call))).Count
+          if ($n -ne 2) { throw "expected 2 decoder calls in whisper_full, found $n" }
+          $s = $s.Replace($call, 'whisper_decode_internal(*ctx, *state, state->batch, whisper_probe_decode_threads(params.n_threads), false, params.abort_callback, params.abort_callback_user_data)')
+          $anchor = 'static bool whisper_decode_internal('
+          $m = ([regex]::Matches($s, [regex]::Escape($anchor))).Count
+          if ($m -ne 1) { throw "expected 1 decoder definition, found $m" }
+          $helper = @(
+            '#include <cstdlib>',
+            '// Probe only: decoder graphs use WHISPER_PROBE_DECODE_THREADS threads when set.',
+            'static int whisper_probe_decode_threads(int n) {',
+            '    const char * v = std::getenv("WHISPER_PROBE_DECODE_THREADS");',
+            '    const int d = v ? std::atoi(v) : 0;',
+            '    return d > 0 ? d : n;',
+            '}',
+            '',
+            ''
+          ) -join "`n"
+          $s = $s.Replace($anchor, $helper + $anchor)
+          [System.IO.File]::WriteAllText($f, $s)
+          $after = ([regex]::Matches($s, 'whisper_probe_decode_threads\(params\.n_threads\)')).Count
+          if ($after -ne 2) { throw "patch applied $after times" }
+          "patched 2 decoder calls"
 
       - name: Vulkan SDK 1.3.296.0 for Windows ARM64 (LunarG, pinned)
         if: matrix.backend == 'vulkan'
@@ -265,8 +298,10 @@ jobs:
         env:
           BACKEND: ${{ matrix.backend }}
           ARCH: ${{ matrix.arch }}
+          PATCH: ${{ matrix.patch }}
         run: |
-          $out = "dist\whisper-probe-winarm64-$env:BACKEND-$env:ARCH"
+          $suffix = if ($env:PATCH) { "-$env:PATCH" } else { '' }
+          $out = "dist\whisper-probe-winarm64-$env:BACKEND-$env:ARCH$suffix"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item build\whisper-probe.exe $out\
           if ($env:BACKEND -eq 'opencl') { Copy-Item "$env:OPENCL_PREFIX\bin\OpenCL.dll" $out\ }
@@ -279,7 +314,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}
-          path: dist/whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}
+          name: whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}${{ matrix.patch && format('-{0}', matrix.patch) || '' }}
+          path: dist/whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}${{ matrix.patch && format('-{0}', matrix.patch) || '' }}
           retention-days: 7
           if-no-files-found: error
