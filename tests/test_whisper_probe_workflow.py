@@ -52,6 +52,8 @@ def probe_errors(workflow: str) -> list[str]:
         errors.append("OpenMP must be off like in the app build")
     if "binary imports DLLs a device may lack" not in workflow:
         errors.append("DLL import check missing")
+    if "armv8.2 dotprod/fp16 code missing" not in workflow:
+        errors.append("dotprod/fp16 presence check missing")
     return errors
 
 
@@ -73,6 +75,7 @@ class WhisperProbeWorkflowContract(unittest.TestCase):
             "no SVE scan": PROBE.replace("binary contains SVE/SME instructions", "skipped", 1),
             "OpenMP on": PROBE.replace("'-DGGML_OPENMP=OFF'", "'-DGGML_OPENMP=ON'", 1),
             "no DLL check": PROBE.replace("binary imports DLLs a device may lack", "skipped", 1),
+            "no feature check": PROBE.replace("armv8.2 dotprod/fp16 code missing", "skipped", 1),
             "private source": PROBE.replace("tools/whisper-probe -B build", "tools/whisper-probe -B build # echo-app", 1),
             "package manager": PROBE.replace("Expand-Archive -Path $ninjaZip", "choco install ninja -y\n          Expand-Archive -Path $ninjaZip", 1),
         }
