@@ -139,7 +139,10 @@ jobs:
             '-DCMAKE_CXX_FLAGS=/EHsc /utf-8',
             "-DWHISPER_SOURCE_DIR=$env:WHISPER_SRC",
             '-DGGML_CPU_AARCH64=OFF',
-            '-DGGML_CPU_REPACK=OFF'
+            '-DGGML_CPU_REPACK=OFF',
+            # whisper-rs-sys turns OpenMP off unless its `openmp` feature is set;
+            # the app does not set it, and devices lack the OpenMP runtime DLL.
+            '-DGGML_OPENMP=OFF'
           )
           switch ($env:BACKEND) {
             'cpu' { }
@@ -173,6 +176,20 @@ jobs:
           "SVE/SME instructions: $hits"
           $found | Select-Object -First 40
           if ($hits -ne 0) { throw "binary contains SVE/SME instructions" }
+
+      - name: Only DLLs every Windows on ARM device has
+        shell: pwsh
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          $allowed = @('KERNEL32.dll', 'ADVAPI32.dll', 'VCRUNTIME140.dll', 'MSVCP140.dll')
+          if ($env:BACKEND -eq 'vulkan') { $allowed += 'vulkan-1.dll' }
+          if ($env:BACKEND -eq 'opencl') { $allowed += 'OpenCL.dll' }
+          $imports = @(& llvm-objdump -p build\whisper-probe.exe | Select-String -Pattern 'DLL Name: (\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
+          if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
+          "Imports: $($imports -join ', ')"
+          $unexpected = @($imports | Where-Object { $_ -notlike 'api-ms-win-crt-*' -and $allowed -notcontains $_ })
+          if ($imports.Count -eq 0 -or $unexpected.Count -ne 0) { throw "binary imports DLLs a device may lack: $($unexpected -join ', ')" }
 
       - name: Package
         shell: pwsh
