@@ -160,8 +160,18 @@ jobs:
           $exe = "build\whisper-probe.exe"
           $asm = & llvm-objdump -d --mattr=+v8a,+neon,+sve,+sve2,+sme $exe
           if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
-          $hits = ($asm | Select-String -Pattern '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b').Count
+          # Report every hit with the function it sits in, so a finding can be traced.
+          $label = ''
+          $found = @()
+          foreach ($line in $asm) {
+            if ($line -match '^[0-9a-f]+ <(.+)>:$') { $label = $Matches[1]; continue }
+            if ($line -match '^\s+[0-9a-f]+:\s.*\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b') {
+              $found += "$label :: $($line.Trim())"
+            }
+          }
+          $hits = $found.Count
           "SVE/SME instructions: $hits"
+          $found | Select-Object -First 40
           if ($hits -ne 0) { throw "binary contains SVE/SME instructions" }
 
       - name: Package
@@ -173,9 +183,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item build\whisper-probe.exe $out\
           if ($env:BACKEND -eq 'opencl') { Copy-Item "$env:OPENCL_PREFIX\bin\OpenCL.dll" $out\ }
-          Get-ChildItem $out -File | ForEach-Object {
+          # Hash first, then write: the list must not include itself.
+          $sums = @(Get-ChildItem $out -File | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
-          } | Out-File -Encoding ascii "$out\SHA256SUMS"
+          })
+          $sums | Out-File -Encoding ascii "$out\SHA256SUMS"
           Get-Content "$out\SHA256SUMS"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
