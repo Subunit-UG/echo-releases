@@ -536,6 +536,149 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("& az account get-access-token --scope $scope --output none", block)
         self.assertIn("throw 'signing service access token unavailable'", block)
 
+    def _fake_release_api(self, root: pathlib.Path) -> dict[str, str]:
+        """Fake `gh api` over a JSON state file; `--jq` is applied with the real jq."""
+        stubs = root / "bin"
+        stubs.mkdir()
+        (stubs / "gh").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, re, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "open(os.environ['CALLS'], 'a').write(' '.join(args) + '\\n')\n"
+            "state = json.load(open(os.environ['STATE']))\n"
+            "assert args[0] == 'api'\n"
+            "method, fields, jq, path, i = 'GET', {}, None, None, 1\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '-X': method = args[i + 1]; i += 1\n"
+            "    elif a in ('-f', '-F'):\n"
+            "        k, v = args[i + 1].split('=', 1)\n"
+            "        fields[k] = {'true': True, 'false': False}.get(v, v) if a == '-F' else v; i += 1\n"
+            "    elif a == '--jq': jq = args[i + 1]; i += 1\n"
+            "    elif a in ('--paginate', '--slurp'): pass\n"
+            "    else: path = a\n"
+            "    i += 1\n"
+            "releases = state['releases']\n"
+            "m = re.fullmatch(r'repos/o/r/releases/([0-9]+)', path or '')\n"
+            "r = re.fullmatch(r'repos/o/r/actions/runs/([0-9]+)', path or '')\n"
+            "if path == 'repos/o/r/releases?per_page=100': out = [releases]\n"
+            "elif path == 'repos/o/r/releases' and method == 'POST':\n"
+            "    out = {'id': state['next_id'], 'assets': [], 'html_url': 'u', **fields}\n"
+            "    releases.append(out)\n"
+            "elif m:\n"
+            "    out = next(x for x in releases if x['id'] == int(m.group(1)))\n"
+            "    if method == 'PATCH': out.update(fields)\n"
+            "elif r and r.group(1) in state['runs']: out = {'status': state['runs'][r.group(1)]}\n"
+            "else: sys.exit(1)\n"
+            "json.dump(state, open(os.environ['STATE'], 'w'))\n"
+            "text = json.dumps(out)\n"
+            "if jq is not None:\n"
+            "    text = subprocess.run(['jq', '-r', jq], input=text, capture_output=True, text=True, check=True).stdout\n"
+            "sys.stdout.write(text)\n"
+        )
+        (stubs / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        for stub in ("gh", "sleep"):
+            (stubs / stub).chmod(0o755)
+        return {
+            **os.environ,
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "CALLS": str(root / "calls"),
+            "STATE": str(root / "state.json"),
+            "GITHUB_OUTPUT": str(root / "output"),
+            "REPO": "o/r",
+            "TAG": "v0.6.200",
+            "PRERELEASE": "false",
+            "GH_TOKEN": "t",
+        }
+
+    def test_reserve_reclaims_only_an_empty_held_draft_of_a_finished_run(self) -> None:
+        script = workflow_run_block("      - id: reserve\n")
+
+        def held(body: str, assets: int = 0) -> dict:
+            return {"id": 7, "tag_name": "v0.6.200", "name": "Echo v0.6.200", "draft": True, "prerelease": False,
+                    "body": body, "assets": [{"name": f"a{n}"} for n in range(assets)], "html_url": "u"}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            env = self._fake_release_api(root)
+
+            def run(releases: list, runs: dict, mode: str = "draft_stable", run_id: str = "200"):
+                (root / "state.json").write_text(json.dumps({"releases": releases, "runs": runs, "next_id": 900}))
+                (root / "calls").write_text("")
+                (root / "output").write_text("")
+                proc = subprocess.run(["bash", "-c", script], cwd=root, check=False, capture_output=True, text=True,
+                                      env={**env, "MODE": mode, "GITHUB_RUN_ID": run_id})
+                state = json.loads((root / "state.json").read_text())
+                return proc, state, (root / "output").read_text(), (root / "calls").read_text()
+
+            # A fresh held draft names the run that reserved it.
+            proc, state, output, _ = run([], {})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(state["releases"][0]["body"], "ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=200")
+            self.assertIn("release_id=900", output)
+
+            # An empty held draft of a finished run is taken over and renamed to this run.
+            proc, state, output, calls = run([held("ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=100")], {"100": "completed"})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("reclaim empty held draft 7", proc.stdout)
+            self.assertEqual(state["releases"][0]["body"], "ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=200")
+            self.assertEqual(state["releases"][0]["tag_name"], "v0.6.200")
+            self.assertIn("release_id=7", output)
+            self.assertLess(calls.index("actions/runs/100"), calls.index("-X PATCH"))
+
+            owned = "ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=100"
+            for releases, runs, mode, run_id in (
+                ([held(owned)], {"100": "in_progress"}, "draft_stable", "200"),
+                ([held(owned)], {"100": "waiting"}, "draft_stable", "200"),
+                ([held(owned)], {"100": "queued"}, "draft_stable", "200"),
+                ([held(owned)], {}, "draft_stable", "200"),
+                ([held(owned, assets=1)], {"100": "completed"}, "draft_stable", "200"),
+                ([held("ECHO_HELD_STABLE_V1")], {"100": "completed"}, "draft_stable", "200"),
+                ([held(owned)], {"100": "completed"}, "draft_stable", "100"),
+                ([held(owned + "\nECHO_RESERVED_BY_RUN=101")], {"100": "completed", "101": "completed"}, "draft_stable", "200"),
+                ([held(owned)], {"100": "completed"}, "stable", "200"),
+                ([held(owned)], {"100": "completed"}, "draft_rc", "200"),
+                ([held(owned), held(owned)], {"100": "completed"}, "draft_stable", "200"),
+                ([{**held(owned), "draft": False}], {"100": "completed"}, "draft_stable", "200"),
+            ):
+                with self.subTest(body=releases[0]["body"], runs=runs, mode=mode, run_id=run_id, n=len(releases)):
+                    proc, state, output, calls = run(releases, runs, mode, run_id)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn("-X PATCH", calls)
+                    self.assertNotIn("-X POST", calls)
+                    self.assertNotIn("release_id=", output)
+
+    def test_build_refuses_to_upload_into_a_draft_another_run_owns(self) -> None:
+        script = workflow_run_block("      - name: Confirm this run still owns the reserved draft\n")
+        self.assertLess(
+            WORKFLOW.index("      - name: Confirm this run still owns the reserved draft\n"),
+            WORKFLOW.index("      - uses: ./_release-ci/.github/actions/confidential-tauri\n"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            env = self._fake_release_api(root)
+            for body, run_id, allowed in (
+                ("ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=200", "200", True),
+                ("ECHO_HELD_STABLE_V1\r\nECHO_RESERVED_BY_RUN=200", "200", True),
+                ("", "200", True),
+                ("ECHO_HELD_STABLE_V1", "200", True),
+                ("ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=300", "200", False),
+                ("ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=200\nECHO_RESERVED_BY_RUN=300", "200", False),
+                ("ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=x", "200", False),
+            ):
+                with self.subTest(body=body, run_id=run_id):
+                    release = {"id": 7, "tag_name": "v0.6.200", "draft": True, "prerelease": False,
+                               "body": body, "assets": []}
+                    (root / "state.json").write_text(json.dumps({"releases": [release], "runs": {}, "next_id": 900}))
+                    (root / "calls").write_text("")
+                    proc = subprocess.run(["bash", "-c", script], cwd=root, check=False, capture_output=True, text=True,
+                                          env={**env, "RELEASE_ID": "7", "GITHUB_RUN_ID": run_id})
+                    self.assertEqual(proc.returncode == 0, allowed, proc.stderr)
+            (root / "state.json").write_text(json.dumps({"releases": [], "runs": {}, "next_id": 900}))
+            missing = subprocess.run(["bash", "-c", script], cwd=root, check=False, capture_output=True, text=True,
+                                     env={**env, "RELEASE_ID": "7", "GITHUB_RUN_ID": "200"})
+            self.assertNotEqual(missing.returncode, 0)
+
     def test_dmg_notarization_step_runtime_replaces_exactly_one_asset(self) -> None:
         script = workflow_run_block("      - name: Notarize and staple the macOS DMG in the reserved draft\n")
         self.assertNotIn("--password", script)

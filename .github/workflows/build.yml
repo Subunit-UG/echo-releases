@@ -224,23 +224,46 @@ jobs:
               echo "::error::$TAG ist bereits veröffentlicht; ein veröffentlichter Release wird nie überschrieben."
               exit 1
             fi
-            if printf '%s' "$release" | jq -e '(.body // "") | contains("ECHO_HELD_STABLE_V1")' >/dev/null; then
-              echo "::error::held stable draft cannot be rebuilt or published; use reviewed promotion"; exit 1
-            fi
-            [ "$MODE" != draft_stable ] || { echo "::error::draft_stable requires a fresh release label"; exit 1; }
             id=$(printf '%s' "$release" | jq -r '.id')
-            # Ein alter Draft darf wiederaufgenommen werden, wird aber schon vor
-            # dem Build auf den explizit gewählten Kanal normalisiert.
-            # `tag_name` MUSS beim PATCH erneut mit: GitHub ersetzt den externen
-            # Quelltag sonst bei Drafts still durch `untagged-<uuid>`.
-            gh api -X PATCH "repos/$REPO/releases/$id" \
-              -f tag_name="$TAG" -f name="Echo $TAG" \
-              -F draft=true -F prerelease="$PRERELEASE" > /dev/null
-            echo "reuse canonical draft $id for $TAG"
+            if printf '%s' "$release" | jq -e '(.body // "") | contains("ECHO_HELD_STABLE_V1")' >/dev/null; then
+              # Ein gehaltener Draft bleibt gesperrt. Einzige Ausnahme: Er ist leer, und
+              # der Lauf, der ihn reserviert hat, ist beendet (z. B. vor der Freigabe der
+              # Signier-Umgebung abgebrochen). Dann hat kein Build hineingeschrieben, und
+              # ein neuer draft_stable-Lauf übernimmt ihn wie eine frische Reservierung.
+              owner=$(printf '%s' "$release" | jq -r '(.body // "") | split("\n") | map(rtrimstr("\r") | select(test("^ECHO_RESERVED_BY_RUN=[0-9]+$")) | ltrimstr("ECHO_RESERVED_BY_RUN=")) | if length == 1 then .[0] else "" end')
+              if [ "$MODE" != draft_stable ] || [ -z "$owner" ] || [ "$owner" = "$GITHUB_RUN_ID" ]; then
+                echo "::error::held stable draft cannot be rebuilt or published; use reviewed promotion"; exit 1
+              fi
+              owner_status=$(gh api "repos/$REPO/actions/runs/$owner" --jq '.status')
+              if [ "$owner_status" != completed ]; then
+                echo "::error::held stable draft $id is still reserved by run $owner ($owner_status)"; exit 1
+              fi
+              # Erst nach dem Ende des reservierenden Laufs zählen: danach lädt er nichts mehr hoch.
+              held_assets=$(gh api "repos/$REPO/releases/$id" --jq '.assets | length')
+              if [ "$held_assets" != 0 ]; then
+                echo "::error::held stable draft cannot be rebuilt or published; use reviewed promotion"; exit 1
+              fi
+              gh api -X PATCH "repos/$REPO/releases/$id" \
+                -f tag_name="$TAG" -f name="Echo $TAG" \
+                -F draft=true -F prerelease="$PRERELEASE" \
+                -f body="$(printf 'ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=%s' "$GITHUB_RUN_ID")" > /dev/null
+              echo "reclaim empty held draft $id for $TAG from finished run $owner"
+            else
+              [ "$MODE" != draft_stable ] || { echo "::error::draft_stable requires a fresh release label"; exit 1; }
+              # Ein alter Draft darf wiederaufgenommen werden, wird aber schon vor
+              # dem Build auf den explizit gewählten Kanal normalisiert.
+              # `tag_name` MUSS beim PATCH erneut mit: GitHub ersetzt den externen
+              # Quelltag sonst bei Drafts still durch `untagged-<uuid>`.
+              gh api -X PATCH "repos/$REPO/releases/$id" \
+                -f tag_name="$TAG" -f name="Echo $TAG" \
+                -F draft=true -F prerelease="$PRERELEASE" > /dev/null
+              echo "reuse canonical draft $id for $TAG"
+            fi
           else
+            # Ein gehaltener Draft nennt den Lauf, der ihn reserviert hat.
             release=$(gh api -X POST "repos/$REPO/releases" \
               -f tag_name="$TAG" -f name="Echo $TAG" \
-              -f body="$([ "$MODE" = draft_stable ] && echo ECHO_HELD_STABLE_V1 || true)" \
+              -f body="$([ "$MODE" = draft_stable ] && printf 'ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=%s' "$GITHUB_RUN_ID" || true)" \
               -F draft=true -F prerelease="$PRERELEASE")
             id=$(printf '%s' "$release" | jq -r '.id // empty')
             if [ -z "$id" ]; then
@@ -807,6 +830,21 @@ jobs:
               ;;
             *) echo "::error::Unknown APPLE_NOTARIZE_METHOD"; exit 1 ;;
           esac
+
+      # A held draft names the run that reserved it. A rerun of an older run
+      # must not upload into a draft that a later run has taken over.
+      - name: Confirm this run still owns the reserved draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          owner=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '(.body // "") | split("\n") | map(rtrimstr("\r") | select(startswith("ECHO_RESERVED_BY_RUN="))) | map(ltrimstr("ECHO_RESERVED_BY_RUN=")) | join(" ")')
+          if [ -n "$owner" ] && [ "$owner" != "$GITHUB_RUN_ID" ]; then
+            echo "::error::draft $RELEASE_ID is reserved by run $owner, not by this run"; exit 1
+          fi
 
       - uses: ./_release-ci/.github/actions/confidential-tauri
         env:
