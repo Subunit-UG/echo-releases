@@ -57,6 +57,11 @@ notarization or Windows Authenticode.
 The fresh draft receives an `ECHO_HELD_STABLE_V1` marker before any build. Its
 assets cannot be rebuilt through another build run; both the poller and normal
 stable mode refuse to publish it. A failed held build stays held for review.
+The marker is followed by `ECHO_RESERVED_BY_RUN=<run id>`. If that run finished
+without uploading anything (for example, it was cancelled before the signing
+environment was approved), a new `draft_stable` run for the same label takes
+over the empty draft and records itself as owner. Build jobs upload only into a
+draft that their own run owns.
 The private tag poller does not discover tags created in this public repository.
 
 After all build jobs succeed, record the numeric draft ID, exact source SHA and
