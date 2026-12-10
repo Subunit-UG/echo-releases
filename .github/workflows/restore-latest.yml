@@ -1,0 +1,102 @@
+name: Restore earlier Latest
+
+# Manual only: marks an earlier published stable release as GitHub Latest again.
+# No build, tag, asset or release text changes; the only write is make_latest on the target.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Earlier published stable vX.Y.Z to mark as Latest"
+        required: true
+        type: string
+      current_latest:
+        description: "Tag that is Latest right now (refuses to run if Latest has changed)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: echo-release-build
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Required reviewers of this environment approve every run before it starts.
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - name: Verify the earlier release and mark it as Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET: ${{ inputs.release_tag }}
+          CURRENT: ${{ inputs.current_latest }}
+        run: |
+          set -euo pipefail
+          # ASCII digit ranges and byte-wise string comparison, independent of the runner locale.
+          export LC_ALL=C
+          fail() { echo "::error::$*"; exit 1; }
+
+          # True if version $1 is lower than version $2. Each of the three parts is compared
+          # as an integer (leading zeros ignored, no integer overflow), never as text.
+          version_lt() {
+            local -a left right
+            local i l r
+            IFS=. read -r -a left <<<"$1"
+            IFS=. read -r -a right <<<"$2"
+            for i in 0 1 2; do
+              l=${left[i]#"${left[i]%%[!0]*}"}; l=${l:-0}
+              r=${right[i]#"${right[i]%%[!0]*}"}; r=${r:-0}
+              if [ "${#l}" -ne "${#r}" ]; then
+                [ "${#l}" -lt "${#r}" ]; return
+              fi
+              if [ "$l" != "$r" ]; then
+                [[ "$l" < "$r" ]]; return
+              fi
+            done
+            return 1
+          }
+
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$TARGET" =~ $stable ]] || fail "release_tag must be a suffixless vX.Y.Z"
+          [[ "$CURRENT" =~ $stable ]] || fail "current_latest must be a suffixless vX.Y.Z"
+          [ "$TARGET" != "$CURRENT" ] || fail "release_tag equals current_latest"
+
+          latest=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name') || fail "cannot read the current Latest release"
+          [ "$latest" = "$CURRENT" ] || fail "Latest is $latest, not $CURRENT"
+
+          target_json=$(gh api "repos/$REPO/releases/tags/$TARGET") || fail "release $TARGET not found"
+          jq -e '.draft == false' <<<"$target_json" >/dev/null || fail "release $TARGET is a draft"
+          jq -e '.prerelease == false' <<<"$target_json" >/dev/null || fail "release $TARGET is a prerelease"
+          jq -e --arg tag "$TARGET" '.tag_name == $tag' <<<"$target_json" >/dev/null \
+            || fail "lookup for $TARGET returned another release"
+          target_id=$(jq -r '.id' <<<"$target_json") || fail "release $TARGET has no id"
+          [[ "$target_id" =~ ^[1-9][0-9]*$ ]] || fail "release $TARGET has an invalid id"
+
+          version_lt "${TARGET#v}" "${CURRENT#v}" || fail "$TARGET is not older than $CURRENT"
+
+          manifests=$(jq '[.assets[]? | select(.name == "latest.json")] | length' <<<"$target_json") \
+            || fail "cannot read the assets of $TARGET"
+          [ "$manifests" = 1 ] || fail "release $TARGET has $manifests latest.json assets, expected exactly one"
+          manifest_id=$(jq -r '[.assets[]? | select(.name == "latest.json")][0].id' <<<"$target_json")
+          [[ "$manifest_id" =~ ^[1-9][0-9]*$ ]] || fail "latest.json of $TARGET has an invalid asset id"
+          manifest_version=$(gh api -H 'Accept: application/octet-stream' "repos/$REPO/releases/assets/$manifest_id" \
+            | jq -er '.version | strings') || fail "cannot read the version from latest.json of $TARGET"
+          [ "$manifest_version" = "${TARGET#v}" ] || fail "latest.json of $TARGET does not name version ${TARGET#v}"
+
+          gh api -X PATCH "repos/$REPO/releases/$target_id" -f make_latest=true >/dev/null
+
+          # Release reads can lag briefly behind the update; re-read a bounded number of times.
+          after=""
+          for attempt in 1 2 3 4 5; do
+            after=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name') || after=""
+            [ "$after" = "$TARGET" ] && break
+            echo "Latest readback $attempt/5: ${after:-unreadable}"
+            sleep 2
+          done
+          [ "$after" = "$TARGET" ] || fail "Latest is ${after:-unreadable} after the update, expected $TARGET"
+          echo "restored Latest to $TARGET (was $CURRENT)"
