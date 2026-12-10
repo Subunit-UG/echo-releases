@@ -23,6 +23,7 @@ WORKFLOW = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
 CONTRACT_WORKFLOW = (ROOT / ".github/workflows/release-contract.yml").read_text(encoding="utf-8")
 PR_CHECK_WORKFLOW = (ROOT / ".github/workflows/pr-check.yml").read_text(encoding="utf-8")
 CLOUD_PROBE_WORKFLOW = (ROOT / ".github/workflows/signing-cloud-probe.yml").read_text(encoding="utf-8")
+RESTORE_WORKFLOW = (ROOT / ".github/workflows/restore-latest.yml").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 PLATFORM_TRUST_DOC = (ROOT / "docs/PLATFORM-TRUST.md").read_text(encoding="utf-8")
 SIGNING_DOC = (ROOT / "docs/SIGNING.md").read_text(encoding="utf-8")
@@ -76,12 +77,12 @@ def azure_signing_scope_errors(workflow: str) -> list[str]:
     return errors
 
 
-def workflow_run_block(after: str) -> str:
-    marker_index = WORKFLOW.index(after)
+def workflow_run_block(after: str, workflow: str = WORKFLOW) -> str:
+    marker_index = workflow.index(after)
     run_marker = "\n        run: |\n"
-    run_index = WORKFLOW.index(run_marker, marker_index) + len(run_marker)
+    run_index = workflow.index(run_marker, marker_index) + len(run_marker)
     lines: list[str] = []
-    for line in WORKFLOW[run_index:].splitlines():
+    for line in workflow[run_index:].splitlines():
         if line and not line.startswith("          "):
             break
         lines.append(line[10:] if line else "")
@@ -274,6 +275,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
             "scripts/verify-platform-windows.ps1",
             "scripts/sign-windows.ps1",
             ".github/workflows/signing-cloud-probe.yml",
+            ".github/workflows/restore-latest.yml",
             "tests/test_release_workflow.py",
             "docs/PLATFORM-TRUST.md",
         ):
@@ -841,6 +843,274 @@ class ReleaseWorkflowContract(unittest.TestCase):
             with self.subTest(mutation=label):
                 self.assertNotEqual(mutant, WORKFLOW)
                 self.assertTrue(azure_signing_scope_errors(mutant))
+
+
+RESTORE_STEP = "      - name: Verify the earlier release and mark it as Latest\n"
+
+
+class RestoreLatestContract(unittest.TestCase):
+    """Manual return of Latest to an earlier stable release: gated, serialized and fail-closed."""
+
+    def test_workflow_is_manual_gated_serialized_and_least_privilege(self) -> None:
+        header, jobs = RESTORE_WORKFLOW.split("\njobs:\n", 1)
+        self.assertRegex(header, r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n")
+        for trigger in ("push:", "pull_request", "schedule:", "repository_dispatch:", "workflow_call:", "workflow_run:"):
+            self.assertNotIn(trigger, RESTORE_WORKFLOW)
+        self.assertIn("\npermissions:\n  contents: read\n", header)
+        self.assertNotIn(": write", header)
+        self.assertRegex(header, r"\nconcurrency:\n  group: echo-release-build\n  cancel-in-progress: false\n")
+        self.assertEqual(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\n", jobs), ["restore"])
+        self.assertIn("    runs-on: ubuntu-24.04\n", jobs)
+        self.assertEqual(re.findall(r"(?m)^    environment: (.+)$", jobs), ["release-signing"])
+        self.assertIn("    permissions:\n      contents: write\n    steps:\n", jobs)
+        self.assertEqual(RESTORE_WORKFLOW.count(": write"), 1)
+        self.assertEqual(re.findall(r"secrets\.([A-Za-z0-9_]+)", RESTORE_WORKFLOW), ["GITHUB_TOKEN"])
+        self.assertNotIn("uses:", RESTORE_WORKFLOW)
+
+    def test_inputs_reach_the_script_only_through_env(self) -> None:
+        script = workflow_run_block(RESTORE_STEP, RESTORE_WORKFLOW)
+        self.assertEqual(RESTORE_WORKFLOW.count("run:"), 1)
+        self.assertTrue(script.startswith("set -euo pipefail\n"))
+        self.assertNotIn("${{", script)
+        self.assertEqual(
+            re.findall(r"\$\{\{ inputs\.[^}]*\}\}", RESTORE_WORKFLOW),
+            ["${{ inputs.release_tag }}", "${{ inputs.current_latest }}"],
+        )
+        self.assertIn("\n          TARGET: ${{ inputs.release_tag }}\n", RESTORE_WORKFLOW)
+        self.assertIn("\n          CURRENT: ${{ inputs.current_latest }}\n", RESTORE_WORKFLOW)
+
+    def test_only_write_is_make_latest_after_every_check(self) -> None:
+        script = workflow_run_block(RESTORE_STEP, RESTORE_WORKFLOW)
+        lowered = RESTORE_WORKFLOW.lower()
+        for forbidden in ("--admin", "delete", "gh release", "upload", "-x post", "-x put", "git tag", "git push"):
+            self.assertNotIn(forbidden, lowered)
+        self.assertEqual(script.count("-X "), 1)
+        self.assertEqual(re.findall(r"(?m)^.*-X PATCH.*$", script),
+                         ['gh api -X PATCH "repos/$REPO/releases/$target_id" -f make_latest=true >/dev/null'])
+        order = [
+            '[[ "$TARGET" =~ $stable ]]',
+            '[[ "$CURRENT" =~ $stable ]]',
+            '[ "$TARGET" != "$CURRENT" ]',
+            '[ "$latest" = "$CURRENT" ]',
+            "'.draft == false'",
+            "'.prerelease == false'",
+            "'.tag_name == $tag'",
+            'version_lt "${TARGET#v}" "${CURRENT#v}"',
+            '[ "$manifests" = 1 ]',
+            '[ "$manifest_version" = "${TARGET#v}" ]',
+            "-X PATCH",
+            '[ "$after" = "$TARGET" ] || fail',
+            'echo "restored Latest to $TARGET (was $CURRENT)"',
+        ]
+        positions = [script.index(marker) for marker in order]
+        self.assertEqual(positions, sorted(positions))
+
+    @staticmethod
+    def _release(release_id: int, tag: str, *, draft: bool = False, prerelease: bool = False,
+                 manifests: int = 1) -> dict:
+        assets = [{"id": 500 + release_id * 10 + n, "name": "latest.json"} for n in range(manifests)]
+        assets.append({"id": 900 + release_id, "name": f"echo_{tag[1:]}_x64-setup.exe"})
+        return {"id": release_id, "tag_name": tag, "draft": draft, "prerelease": prerelease, "assets": assets}
+
+    def _fake_github(self, root: pathlib.Path) -> dict[str, str]:
+        """Fake `gh api` for release reads, asset downloads and release PATCH; `--jq` uses the real jq."""
+        stubs = root / "bin"
+        stubs.mkdir()
+        (stubs / "gh").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, re, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "if not args or args[0] != 'api': sys.exit('unexpected gh command')\n"
+            "method, fields, headers, jq, path, i = 'GET', {}, [], None, None, 1\n"
+            "while i < len(args):\n"
+            "    a = args[i]\n"
+            "    if a == '-X': method = args[i + 1]; i += 1\n"
+            "    elif a in ('-f', '-F'): k, v = args[i + 1].split('=', 1); fields[k] = v; i += 1\n"
+            "    elif a == '-H': headers.append(args[i + 1]); i += 1\n"
+            "    elif a == '--jq': jq = args[i + 1]; i += 1\n"
+            "    elif a.startswith('-') or path is not None: sys.exit('unexpected argument ' + a)\n"
+            "    else: path = a\n"
+            "    i += 1\n"
+            "with open(os.environ['CALLS'], 'a') as log:\n"
+            "    log.write(json.dumps({'method': method, 'path': path, 'fields': fields, 'headers': headers}) + '\\n')\n"
+            "state = json.load(open(os.environ['STATE']))\n"
+            "releases = state['releases']\n"
+            "by_id = re.fullmatch(r'repos/o/r/releases/([0-9]+)', path or '')\n"
+            "by_tag = re.fullmatch(r'repos/o/r/releases/tags/(.+)', path or '')\n"
+            "asset = re.fullmatch(r'repos/o/r/releases/assets/([0-9]+)', path or '')\n"
+            "def release(match):\n"
+            "    found = [r for r in releases if match(r)]\n"
+            "    if not found: sys.exit('HTTP 404: Not Found')\n"
+            "    return found[0]\n"
+            "if method == 'GET' and path == 'repos/o/r/releases/latest':\n"
+            "    if 'pending_latest' in state:\n"
+            "        if state['lag'] > 0: state['lag'] -= 1\n"
+            "        else: state['latest'] = state.pop('pending_latest')\n"
+            "    json.dump(state, open(os.environ['STATE'], 'w'))\n"
+            "    out = json.dumps(release(lambda r: r['tag_name'] == state['latest']))\n"
+            "elif method == 'GET' and by_tag:\n"
+            "    tag = by_tag.group(1)\n"
+            "    wanted = state['tag_lookup'].get(tag)\n"
+            "    out = json.dumps(release(lambda r: r['id'] == wanted if wanted else r['tag_name'] == tag))\n"
+            "elif method == 'GET' and asset:\n"
+            "    if asset.group(1) not in state['asset_bodies']: sys.exit('HTTP 404: Not Found')\n"
+            "    if 'Accept: application/octet-stream' in headers: out = state['asset_bodies'][asset.group(1)]\n"
+            "    else: out = json.dumps({'id': int(asset.group(1)), 'name': 'latest.json', 'state': 'uploaded'})\n"
+            "elif method == 'PATCH' and by_id:\n"
+            "    target = release(lambda r: r['id'] == int(by_id.group(1)))\n"
+            "    if fields.get('make_latest') == 'true' and not state['latest_sticks']:\n"
+            "        state['pending_latest'] = target['tag_name']\n"
+            "    json.dump(state, open(os.environ['STATE'], 'w'))\n"
+            "    out = json.dumps(target)\n"
+            "else: sys.exit(f'unexpected call {method} {path}')\n"
+            "if jq is not None:\n"
+            "    out = subprocess.run(['jq', '-r', jq], input=out, capture_output=True, text=True, check=True).stdout\n"
+            "sys.stdout.write(out)\n"
+        )
+        (stubs / "sleep").write_text("#!/bin/sh\nexit 0\n")
+        for stub in ("gh", "sleep"):
+            (stubs / stub).chmod(0o755)
+        return {
+            **os.environ,
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "CALLS": str(root / "calls"),
+            "STATE": str(root / "state.json"),
+            "REPO": "o/r",
+            "GH_TOKEN": "t",
+        }
+
+    def _run_restore(self, root: pathlib.Path, env: dict[str, str], target: str, current: str,
+                     releases: list[dict], latest: str | None, *, bodies: dict | None = None,
+                     latest_sticks: bool = False, lag: int = 0, tag_lookup: dict | None = None):
+        asset_bodies = {
+            str(asset["id"]): json.dumps({"version": release["tag_name"][1:], "platforms": {}})
+            for release in releases for asset in release["assets"] if asset["name"] == "latest.json"
+        }
+        for asset_id, body in (bodies or {}).items():
+            if body is None:
+                asset_bodies.pop(asset_id, None)
+            else:
+                asset_bodies[asset_id] = body
+        state = {"releases": releases, "latest": latest, "asset_bodies": asset_bodies,
+                 "latest_sticks": latest_sticks, "lag": lag, "tag_lookup": tag_lookup or {}}
+        (root / "state.json").write_text(json.dumps(state))
+        (root / "calls").write_text("")
+        proc = subprocess.run(
+            ["bash", "-c", workflow_run_block(RESTORE_STEP, RESTORE_WORKFLOW)],
+            cwd=root, env={**env, "TARGET": target, "CURRENT": current},
+            check=False, capture_output=True, text=True,
+        )
+        calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+        return proc, json.loads((root / "state.json").read_text()), calls
+
+    def test_restores_only_the_verified_earlier_release(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            env = self._fake_github(root)
+            for target, current, lag in (
+                ("v0.6.99", "v0.6.100", 0),
+                ("v0.9.5", "v1.0.0", 0),
+                ("v1.2.3", "v1.10.0", 0),
+                ("v1.9.9", "v2.0.0", 0),
+                ("v0.6.98", "v0.6.100", 2),
+            ):
+                with self.subTest(target=target, current=current, lag=lag):
+                    releases = [self._release(7, target), self._release(8, current),
+                                self._release(9, "v9.0.0-rc.1", draft=True, prerelease=True)]
+                    proc, state, calls = self._run_restore(root, env, target, current, releases, current, lag=lag)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn(f"restored Latest to {target} (was {current})\n", proc.stdout)
+                    self.assertEqual(state["latest"], target)
+                    writes = [call for call in calls if call["method"] != "GET"]
+                    self.assertEqual(writes, [{"method": "PATCH", "path": "repos/o/r/releases/7",
+                                               "fields": {"make_latest": "true"}, "headers": []}])
+                    downloads = [call for call in calls if "/releases/assets/" in call["path"]]
+                    self.assertEqual(downloads, [{"method": "GET", "path": "repos/o/r/releases/assets/570",
+                                                  "fields": {}, "headers": ["Accept: application/octet-stream"]}])
+                    patch = calls.index(writes[0])
+                    self.assertEqual(calls[-1]["path"], "repos/o/r/releases/latest")
+                    self.assertEqual(len(calls) - patch - 1, lag + 1)
+
+    def test_refuses_every_unverified_restore_without_any_write(self) -> None:
+        older, current, newer = "v0.6.99", "v0.6.100", "v0.6.101"
+        valid = [self._release(7, older), self._release(8, current), self._release(9, newer)]
+        cases = {
+            "target with rc suffix": dict(target="v0.6.99-rc.1", error="release_tag must be a suffixless vX.Y.Z"),
+            "target without v": dict(target="0.6.99", error="release_tag must be a suffixless vX.Y.Z"),
+            "target with two parts": dict(target="v0.6", error="release_tag must be a suffixless vX.Y.Z"),
+            "target with a second line": dict(target="v0.6.99\nv0.6.98", error="release_tag must be a suffixless vX.Y.Z"),
+            "target empty": dict(target="", error="release_tag must be a suffixless vX.Y.Z"),
+            "current with rc suffix": dict(current="v0.6.100-rc.1", error="current_latest must be a suffixless vX.Y.Z"),
+            "current with build suffix": dict(current="v0.6.100+1", error="current_latest must be a suffixless vX.Y.Z"),
+            "current empty": dict(current="", error="current_latest must be a suffixless vX.Y.Z"),
+            "target equals current": dict(target=current, error="release_tag equals current_latest"),
+            "current is no longer Latest": dict(latest=newer, error=f"Latest is {newer}, not {current}"),
+            "no Latest at all": dict(latest=None, error="cannot read the current Latest release"),
+            "target missing": dict(target="v0.6.98", error="release v0.6.98 not found"),
+            "target is a draft": dict(releases=[self._release(7, older, draft=True)] + valid[1:],
+                                      error=f"release {older} is a draft"),
+            "target is a prerelease": dict(releases=[self._release(7, older, prerelease=True)] + valid[1:],
+                                           error=f"release {older} is a prerelease"),
+            "lookup returns another release": dict(releases=valid + [self._release(6, "v0.6.97")],
+                                                   tag_lookup={older: 6},
+                                                   error=f"lookup for {older} returned another release"),
+            "target is newer": dict(target=newer, error=f"{newer} is not older than {current}"),
+            "target newer only as a number": dict(target="v0.6.100", current="v0.6.99", latest="v0.6.99",
+                                                  releases=[self._release(7, "v0.6.100"), self._release(8, "v0.6.99")],
+                                                  error="v0.6.100 is not older than v0.6.99"),
+            "target newer by major": dict(target="v10.0.0", current="v9.0.0", latest="v9.0.0",
+                                          releases=[self._release(7, "v10.0.0"), self._release(8, "v9.0.0")],
+                                          error="v10.0.0 is not older than v9.0.0"),
+            "same version with leading zero": dict(target="v0.6.0100", releases=[self._release(7, "v0.6.0100")] + valid[1:],
+                                                   error=f"v0.6.0100 is not older than {current}"),
+            "latest.json missing": dict(releases=[self._release(7, older, manifests=0)] + valid[1:],
+                                        error=f"release {older} has 0 latest.json assets, expected exactly one"),
+            "latest.json twice": dict(releases=[self._release(7, older, manifests=2)] + valid[1:],
+                                      error=f"release {older} has 2 latest.json assets, expected exactly one"),
+            "latest.json with invalid asset id": dict(
+                releases=[{**self._release(7, older), "assets": [{"id": "x1", "name": "latest.json"}]}] + valid[1:],
+                error=f"latest.json of {older} has an invalid asset id"),
+            "latest.json names another version": dict(bodies={"570": json.dumps({"version": "0.6.100"})},
+                                                      error=f"latest.json of {older} does not name version 0.6.99"),
+            "latest.json version is no string": dict(bodies={"570": '{"version": 0.6}'},
+                                                     error=f"cannot read the version from latest.json of {older}"),
+            "latest.json without version": dict(bodies={"570": "{}"},
+                                                error=f"cannot read the version from latest.json of {older}"),
+            "latest.json download fails": dict(bodies={"570": None},
+                                               error=f"cannot read the version from latest.json of {older}"),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            env = self._fake_github(root)
+            for label, case in cases.items():
+                with self.subTest(label):
+                    latest = case.get("latest", current)
+                    proc, state, calls = self._run_restore(
+                        root, env, case.get("target", older), case.get("current", current),
+                        case.get("releases", valid), latest,
+                        bodies=case.get("bodies"), tag_lookup=case.get("tag_lookup"),
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("::error::" + case["error"] + "\n", proc.stdout)
+                    self.assertEqual([call for call in calls if call["method"] != "GET"], [])
+                    self.assertEqual(state["latest"], latest)
+                    self.assertNotIn("restored Latest", proc.stdout)
+
+    def test_fails_when_latest_does_not_switch_after_the_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            env = self._fake_github(root)
+            releases = [self._release(7, "v0.6.99"), self._release(8, "v0.6.100")]
+            proc, state, calls = self._run_restore(root, env, "v0.6.99", "v0.6.100", releases, "v0.6.100",
+                                                   latest_sticks=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("::error::Latest is v0.6.100 after the update, expected v0.6.99\n", proc.stdout)
+            self.assertNotIn("restored Latest", proc.stdout)
+            writes = [index for index, call in enumerate(calls) if call["method"] != "GET"]
+            self.assertEqual(len(writes), 1)
+            readbacks = calls[writes[0] + 1:]
+            self.assertEqual([call["path"] for call in readbacks], ["repos/o/r/releases/latest"] * 5)
+            self.assertEqual(state["latest"], "v0.6.100")
 
 
 class ReleasePolicyContract(unittest.TestCase):

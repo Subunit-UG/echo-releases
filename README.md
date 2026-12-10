@@ -91,6 +91,25 @@ attestation assets and DMG signatures for the platforms that pass. Signing uses
 the protected signing environment. When rotating the updater key, keep the public
 key in `scripts/store-attestation-tauri.conf.json` in sync with `tauri.conf.json`.
 
+### Restore an earlier Latest
+
+`restore-latest.yml` marks an earlier published stable release as GitHub
+Latest again. Open **Actions → Restore earlier Latest → Run workflow** and enter
+`release_tag` (the earlier suffixless `vX.Y.Z`) and `current_latest` (the tag
+that is Latest right now). The run needs an approval in the protected
+`release-signing` environment and shares the release lock with `build.yml` and
+`promote-stable.yml`.
+
+Before it writes anything, the workflow checks that both inputs are suffixless
+`vX.Y.Z` labels and differ, that `current_latest` is still Latest, that the
+target is a published release that is neither a draft nor a prerelease, that it
+is older than `current_latest` (each version part compared as a number), and that
+it carries exactly one `latest.json` naming its own version. Any failed check
+stops the run without changes. It then sets only `make_latest` on the target and
+reads Latest back. Nothing is built, deleted, uploaded or otherwise edited. The
+update feed (`releases/latest/download/latest.json`) then serves the target's
+manifest; the next Stable publication becomes Latest again as usual.
+
 ### Source commits must be on `main`
 
 `build.yml` builds only source commits that are part of the source repository's
