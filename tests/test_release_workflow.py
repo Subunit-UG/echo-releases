@@ -185,6 +185,23 @@ class ReleaseWorkflowContract(unittest.TestCase):
                 self.assertNotRegex(workflow, r"(?im)^\s*uses:\s*[^\n]*(?:rust-cache|cache[^\n]*rust)")
         self.assertEqual(CONTRACT_WORKFLOW.count('".github/workflows/pr-check.yml"'), 2)
 
+    def test_pr_check_binds_its_run_to_the_expected_commit(self) -> None:
+        header = PR_CHECK_WORKFLOW.split("\njobs:\n", 1)[0]
+        self.assertIn(
+            "run-name: ${{ inputs.source_sha != '' && format('PR Check (Quell-Repo) {0}', inputs.source_sha)"
+            " || 'PR Check (Quell-Repo)' }}",
+            header,
+        )
+        self.assertRegex(header, r"\n      source_sha:\n(?:        #[^\n]*\n)*        description: [^\n]+\n        required: false\n")
+        # Both checkout steps validate the SHA before git and compare it after the clone.
+        self.assertEqual(PR_CHECK_WORKFLOW.count("SRC_SHA: ${{ inputs.source_sha }}"), 2)
+        self.assertEqual(PR_CHECK_WORKFLOW.count("grep -Eq '^[0-9a-f]{40}$'"), 2)
+        self.assertEqual(PR_CHECK_WORKFLOW.count('[ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]'), 2)
+        self.assertNotIn("${{ inputs.source_sha }}\n          run", PR_CHECK_WORKFLOW)
+        for line in PR_CHECK_WORKFLOW.splitlines():
+            if "run:" in line or line.strip().startswith(("git ", "echo ", "if ")):
+                self.assertNotIn("${{ inputs.source_sha }}", line, "SHA only via env, never inline")
+
     def test_same_tag_reservation_is_serialized_and_duplicate_safe(self) -> None:
         self.assertIn("group: echo-release-${{ needs.prepare.outputs.tag }}", WORKFLOW)
         self.assertIn("if [ \"$count\" -gt 1 ]; then", WORKFLOW)

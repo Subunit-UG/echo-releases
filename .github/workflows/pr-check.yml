@@ -72,6 +72,9 @@
 # ──────────────────────────────────────────────────────────────────────────────
 
 name: PR Check (Quell-Repo)
+# Mit `source_sha` endet der Lauftitel auf genau diesen Commit. So lässt sich
+# ein Lauf eindeutig einem geprüften Stand zuordnen (Suche nach " <sha>").
+run-name: ${{ inputs.source_sha != '' && format('PR Check (Quell-Repo) {0}', inputs.source_sha) || 'PR Check (Quell-Repo)' }}
 
 on:
   workflow_dispatch:
@@ -83,6 +86,13 @@ on:
         description: "Branch/Tag im privaten echo-tauri (z. B. fix/chart-text-squeeze) — keine SHA"
         required: true
         default: "main"
+      source_sha:
+        # Optional: der erwartete Commit (40 Hex-Zeichen). Steht `ref` nach dem
+        # Clone auf einem anderen Commit, bricht jeder Job ab, statt einen
+        # anderen Stand zu prüfen.
+        description: "Erwarteter Commit von ref (40 Hex-Zeichen, optional)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -117,9 +127,14 @@ jobs:
         shell: bash
         env:
           SRC_REF: ${{ inputs.ref }}
+          SRC_SHA: ${{ inputs.source_sha }}
           DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
         run: |
           set -euo pipefail
+          if [ -n "$SRC_SHA" ]; then
+            printf '%s' "$SRC_SHA" | grep -Eq '^[0-9a-f]{40}$' \
+              || { echo "::error::ungültiger source_sha"; exit 1; }
+          fi
           # Enger Zeichensatz für den Ref (Branch/Tag). Kein `..`, kein führendes
           # `-`, keine Shell-Metazeichen. Gleiches Prinzip wie build.yml.
           case "$SRC_REF" in
@@ -134,6 +149,9 @@ jobs:
           git clone --depth 1 --branch "$SRC_REF" "git@github.com:$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C src config --unset-all core.sshCommand 2>/dev/null || true
           rm -f "$HOME/.ssh/echo_ci"
+          if [ -n "$SRC_SHA" ] && [ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]; then
+            echo "::error::$SRC_REF steht nicht auf source_sha"; exit 1
+          fi
           echo "ausgecheckt: $SRC_REF → $(git -C src rev-parse --short HEAD)"
 
       # MUSS direkt nach dem Clone und VOR jedem Build-/Test-Schritt laufen:
@@ -281,9 +299,14 @@ jobs:
         shell: bash
         env:
           SRC_REF: ${{ inputs.ref }}
+          SRC_SHA: ${{ inputs.source_sha }}
           DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
         run: |
           set -euo pipefail
+          if [ -n "$SRC_SHA" ]; then
+            printf '%s' "$SRC_SHA" | grep -Eq '^[0-9a-f]{40}$' \
+              || { echo "::error::ungültiger source_sha"; exit 1; }
+          fi
           case "$SRC_REF" in
             -*|*..*|*" "*) echo "::error::ungültiger ref"; exit 1 ;;
           esac
@@ -296,6 +319,9 @@ jobs:
           git clone --depth 1 --branch "$SRC_REF" "git@github.com:$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C src config --unset-all core.sshCommand 2>/dev/null || true
           rm -f "$HOME/.ssh/echo_ci"
+          if [ -n "$SRC_SHA" ] && [ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]; then
+            echo "::error::$SRC_REF steht nicht auf source_sha"; exit 1
+          fi
 
       # Fail-closed, identisch zum Linux-Job (Begründung dort).
       - name: Reserve trusted CI paths
