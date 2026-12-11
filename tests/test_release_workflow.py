@@ -195,7 +195,9 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertRegex(header, r"\n      source_sha:\n(?:        #[^\n]*\n)*        description: [^\n]+\n        required: false\n")
         # Both checkout steps validate the SHA before git and compare it after the clone.
         self.assertEqual(PR_CHECK_WORKFLOW.count("SRC_SHA: ${{ inputs.source_sha }}"), 2)
-        self.assertEqual(PR_CHECK_WORKFLOW.count("grep -Eq '^[0-9a-f]{40}$'"), 2)
+        # The whole value is matched (bash regex), not line by line like grep.
+        self.assertEqual(PR_CHECK_WORKFLOW.count('! [[ "$SRC_SHA" =~ ^[0-9a-f]{40}$ ]]'), 2)
+        self.assertNotIn("printf '%s' \"$SRC_SHA\" | grep", PR_CHECK_WORKFLOW)
         self.assertEqual(PR_CHECK_WORKFLOW.count('[ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]'), 2)
         self.assertNotIn("${{ inputs.source_sha }}\n          run", PR_CHECK_WORKFLOW)
         for line in PR_CHECK_WORKFLOW.splitlines():

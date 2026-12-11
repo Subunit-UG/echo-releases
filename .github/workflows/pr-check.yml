@@ -131,9 +131,9 @@ jobs:
           DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [ -n "$SRC_SHA" ]; then
-            printf '%s' "$SRC_SHA" | grep -Eq '^[0-9a-f]{40}$' \
-              || { echo "::error::ungültiger source_sha"; exit 1; }
+          # Ganzer Wert, nicht zeilenweise: genau 40 Hex-Zeichen.
+          if [ -n "$SRC_SHA" ] && ! [[ "$SRC_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ungültiger source_sha"; exit 1
           fi
           # Enger Zeichensatz für den Ref (Branch/Tag). Kein `..`, kein führendes
           # `-`, keine Shell-Metazeichen. Gleiches Prinzip wie build.yml.
@@ -303,9 +303,9 @@ jobs:
           DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
         run: |
           set -euo pipefail
-          if [ -n "$SRC_SHA" ]; then
-            printf '%s' "$SRC_SHA" | grep -Eq '^[0-9a-f]{40}$' \
-              || { echo "::error::ungültiger source_sha"; exit 1; }
+          # Ganzer Wert, nicht zeilenweise: genau 40 Hex-Zeichen.
+          if [ -n "$SRC_SHA" ] && ! [[ "$SRC_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ungültiger source_sha"; exit 1
           fi
           case "$SRC_REF" in
             -*|*..*|*" "*) echo "::error::ungültiger ref"; exit 1 ;;
