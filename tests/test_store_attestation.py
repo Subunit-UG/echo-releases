@@ -478,8 +478,11 @@ class AttestationWorkflowTests(unittest.TestCase):
                 f"needs.{platform}.result == 'success' && needs.{platform}.outputs.proof || ''"
             ), 2)
         stable = (WORKFLOWS / "promote-stable.yml").read_text()
-        self.assertIn("  attest:\n    needs: publish\n    uses: ./.github/workflows/store-attestation.yml", stable)
-        self.assertIn("release_id: ${{ inputs.release_id }}", stable.split("  attest:\n")[1])
+        attest = stable.split("  attest:\n", 1)[1]
+        self.assertTrue(attest.startswith("    needs: publish\n"))
+        self.assertIn("    if: ${{ !cancelled() && needs.publish.result == 'success' }}\n"
+                      "    uses: ./.github/workflows/store-attestation.yml", attest)
+        self.assertIn("release_id: ${{ inputs.release_id }}", attest)
 
 
 if __name__ == "__main__":
