@@ -265,6 +265,9 @@ jobs:
 
   attest:
     needs: publish
+    # publish itself runs after optional (skipped) trust jobs; without an explicit status
+    # function this job inherits the skipped ancestor and never runs.
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     uses: ./.github/workflows/store-attestation.yml
     permissions:
       contents: write
