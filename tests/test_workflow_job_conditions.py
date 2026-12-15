@@ -39,6 +39,8 @@ def jobs(text: str) -> dict[str, dict[str, object]]:
             continue
         if current is None:
             continue
+        if re.match(r"^    needs:\s*$", line):
+            raise ValueError(f"{current}: multi-line needs is not supported by this check")
         match = NEEDS.match(line)
         if match:
             value = match.group(1)
@@ -97,6 +99,10 @@ class WorkflowJobConditions(unittest.TestCase):
         self.assertEqual(blind_jobs(sample), [("after", ["publish"])])
         fixed = sample.replace("    needs: publish\n    runs-on", "    needs: publish\n    if: ${{ !cancelled() }}\n    runs-on")
         self.assertEqual(blind_jobs(fixed), [])
+
+    def test_unknown_needs_form_fails_instead_of_passing(self):
+        with self.assertRaises(ValueError):
+            jobs("jobs:\n  after:\n    needs:\n      - publish\n    runs-on: x\n")
 
     def test_no_workflow_job_is_silently_skipped_behind_a_tolerant_ancestor(self):
         findings = {
