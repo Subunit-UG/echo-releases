@@ -17,6 +17,12 @@ held = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(held)
 MAC_NATIVE = {'NATIVE_MAC_APP': 'b'*64, 'NATIVE_MAC_DMG': 'b'*64}
 
 
+def attested(release, tag):
+    """The release as Latest after the prerelease stage attached the store attestation assets."""
+    extra = [dict(name=name, state='uploaded', id=300+i, size=4) for i, name in enumerate(sorted(held.attestation_names(tag)))]
+    return dict(release, draft=False, prerelease=False, assets=release['assets']+extra)
+
+
 class HeldStableTests(unittest.TestCase):
     def setUp(self):
         self.source = 'a' * 40; self.tag = 'v0.6.11'; self.repo = 'Subunit-UG/echo-releases'
@@ -176,22 +182,22 @@ class PromotionWriteBoundary(unittest.TestCase):
     def test_failed_verification_cannot_patch_or_upload(self):
         argv=['held-stable.py','publish','--repo','Subunit-UG/echo-releases','--release-id','20',
               '--source-commit','a'*40,'--tag','v0.6.11','--directory','unused',
-              '--receipt-sha256','b'*64,'--config','unused-config']
+              '--receipt-sha256','b'*64,'--config','unused-config','--stage','stable']
         with patch.object(held.sys,'argv',argv), patch.object(held,'verify',side_effect=ValueError('bad crypto')), patch.object(held,'api') as api:
             with self.assertRaises(ValueError): held.main()
             api.assert_not_called()
 
     def test_successful_promotion_performs_only_one_release_patch(self):
         case=HeldStableTests(); case.setUp()
-        published=dict(case.release,draft=False)
+        published=attested(case.release,case.tag)
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
-              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused','--stage','stable']
         calls=[]; older=dict(published,id=19,tag_name='v0.6.10')
         def api(repo, route, *extra, **kwargs):
             patched=any('PATCH' in e for _,e in calls)
             calls.append((route,extra))
             return older if route=='releases/latest' and not patched else published
-        with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.dict('os.environ',MAC_NATIVE):
+        with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(published))), patch.object(held,'api',side_effect=api), patch.dict('os.environ',MAC_NATIVE):
             self.assertEqual(held.main(),0)
         self.assertEqual(len(calls),4)
         self.assertEqual(calls[0],('releases/latest',()))
@@ -203,9 +209,9 @@ class PromotionWriteBoundary(unittest.TestCase):
 
     def test_old_or_wrong_tag_latest_never_repatches_or_reports_success(self):
         import contextlib, io
-        case=HeldStableTests(); case.setUp(); published=dict(case.release,draft=False)
+        case=HeldStableTests(); case.setUp(); published=attested(case.release,case.tag)
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
-              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused','--stage','stable']
         for latest in (dict(published,id=19),dict(published,tag_name='v0.6.10'),
                        dict(published,draft=True),dict(published,assets=[])):
             with self.subTest(latest=latest.get('tag_name')):
@@ -216,7 +222,7 @@ class PromotionWriteBoundary(unittest.TestCase):
                     if route=='releases/latest':
                         return latest if patched else older
                     return published
-                with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep') as sleep, patch.dict('os.environ',MAC_NATIVE), contextlib.redirect_stdout(output):
+                with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(published))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep') as sleep, patch.dict('os.environ',MAC_NATIVE), contextlib.redirect_stdout(output):
                     with self.assertRaisesRegex(ValueError,'did not converge'): held.main()
                 self.assertEqual(sum('PATCH' in extra for _,extra,_ in calls),1)
                 reads=[call for call in calls if call[0]=='releases/latest']
@@ -247,7 +253,7 @@ class PromotionWriteBoundary(unittest.TestCase):
     def test_zero_x_publish_requires_exact_macos_native_hashes(self):
         case=HeldStableTests(); case.setUp()
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
-              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused','--stage','stable']
         for env in ({}, {'NATIVE_MAC_APP':'b'*64}, {'NATIVE_MAC_APP':'b'*64,'NATIVE_MAC_DMG':'e'*64}):
             with self.subTest(env=env), patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api') as api, patch.dict('os.environ',env,clear=True):
                 with self.assertRaisesRegex(ValueError,'native trust hash'): held.main()
@@ -256,15 +262,15 @@ class PromotionWriteBoundary(unittest.TestCase):
     def test_v1_publish_requires_exact_native_hashes(self):
         case=HeldStableTests(); case.setUp(); case.receipt['requires_platform_trust']=True
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
-              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused','--stage','stable']
         with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api') as api, patch.dict('os.environ',{},clear=True):
             with self.assertRaises(ValueError): held.main()
             api.assert_not_called()
 
     def _publish_with_latest(self, latest):
-        case=HeldStableTests(); case.setUp(); published=dict(case.release,draft=False)
+        case=HeldStableTests(); case.setUp(); published=attested(case.release,case.tag)
         args=['held-stable.py','publish','--repo',case.repo,'--release-id','20',
-              '--source-commit',case.source,'--tag',case.tag,'--directory','unused']
+              '--source-commit',case.source,'--tag',case.tag,'--directory','unused','--stage','stable']
         calls=[]
         def api(repo, route, *extra, **kwargs):
             patched=any('PATCH' in e for _,e in calls)
@@ -273,7 +279,7 @@ class PromotionWriteBoundary(unittest.TestCase):
                 if isinstance(latest, BaseException): raise latest
                 return latest
             return published
-        with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(case.release))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep'), patch.dict('os.environ',MAC_NATIVE):
+        with patch.object(held.sys,'argv',args), patch.object(held,'verify',return_value=(case.receipt,held.inventory(published))), patch.object(held,'api',side_effect=api), patch.object(held.time,'sleep'), patch.dict('os.environ',MAC_NATIVE):
             try:
                 held.main(); error=None
             except (ValueError, subprocess.SubprocessError) as caught:
@@ -327,7 +333,7 @@ class OrgMoveContract(unittest.TestCase):
     @staticmethod
     def argv(action, repo, case):
         return ['held-stable.py', action, '--repo', repo, '--release-id', '20', '--source-commit', case.source,
-                '--tag', case.tag, '--directory', 'unused']
+                '--tag', case.tag, '--directory', 'unused', '--stage', 'prerelease']
 
     def test_only_this_repository_under_old_user_or_new_org(self):
         for value in (OLD, NEW, 'subunit-ug/echo-releases', 'SUBUNIT-AI/Echo-Releases'):
@@ -409,7 +415,8 @@ class OrgMoveContract(unittest.TestCase):
             updater = types.SimpleNamespace(verify=lambda namespace: {'public_key_sha256': 'd'*64})
             # Promoted after the move: github.repository is now the org name.
             args = argparse.Namespace(repo=NEW, release_id=20, source_commit=source, tag=tag, directory=root/'proof',
-                                      receipt_sha256=hashlib.sha256(files[held.RECEIPT]).hexdigest(), config=root/'config')
+                                      receipt_sha256=hashlib.sha256(files[held.RECEIPT]).hexdigest(), config=root/'config',
+                                      stage='prerelease')
             with patch.object(held,'canonical',side_effect=lambda repo,*rest: calls.append(repo)), \
                     patch.object(held,'api',side_effect=api), patch.object(held,'download',side_effect=download), \
                     patch.object(held.subprocess,'run',side_effect=run), \
