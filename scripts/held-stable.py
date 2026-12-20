@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Seal a held stable draft; independently recheck before same-byte promotion.
+"""Seal a held stable draft; independently recheck before each same-byte promotion stage.
 
+Promotion has two stages. Stage prerelease publishes the sealed draft as a prerelease that is
+not Latest. Stage stable starts only from that prerelease and marks it Latest. Between the two,
+store-attestation.yml adds exactly the assets named by attestation_names().
 The receipt hash is a manual approval input, never inferred from mutable metadata.
 Only the publish subcommand mutates an existing release; it never uploads assets.
 """
@@ -24,6 +27,10 @@ TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 # organization Subunit-UG under the same name; both names address one repository.
 # Exactly these two owners, ASCII only (case-insensitive like GitHub), nothing else.
 OWN_REPO = re.compile(r'(?:subunit-ai|subunit-ug)/echo-releases', re.ASCII | re.IGNORECASE)
+# Release states as (draft, prerelease).
+STATES = {'draft': (True, False), 'prerelease': (False, True), 'published': (False, False)}
+# Each promotion stage starts from exactly one state.
+STAGES = {'prerelease': 'draft', 'stable': 'prerelease'}
 
 
 def require(value, message):
@@ -105,25 +112,44 @@ def canonical(repo, release_id, tag):
     require(len(matches) == 1 and matches[0].get('id') == release_id, 'ambiguous canonical release')
 
 
-def boundary(release, release_id, tag):
+def attestation_names(tag):
+    """Assets store-attestation.yml adds to a published release: per platform one attestation and
+    its signature, plus the signature of the macOS disk image."""
+    ver = tag[1:]
+    documents = [f'attest-{platform}-{ver}.json' for platform in ('macos', 'windows')]
+    return frozenset(documents + [name + '.sig' for name in documents] + [f'echo_{ver}_aarch64.dmg.sig'])
+
+
+def stage_assets(stage, tag):
+    """Assets allowed in addition to the receipt inventory when a stage starts."""
+    require(stage in STAGES, f'unknown promotion stage {stage!r}')
+    return attestation_names(tag) if stage == 'stable' else frozenset()
+
+
+def boundary(release, release_id, tag, state='draft'):
     require(release.get('id') == release_id and release.get('tag_name') == tag,
             'release identity changed')
-    require(release.get('draft') is True and release.get('prerelease') is False,
-            'release escaped stable draft boundary')
+    require(state in STATES, f'unknown release state {state!r}')
+    draft, prerelease = STATES[state]
+    require(release.get('draft') is draft and release.get('prerelease') is prerelease,
+            f'release escaped {state} boundary')
     require(MARKER in (release.get('body') or ''), 'release lacks held marker')
 
 
-def validate_receipt(receipt, release, source, tag, release_id):
+def validate_receipt(receipt, release, source, tag, release_id, state='draft', extra=frozenset()):
     require(type(receipt) is dict and type(receipt.get('schema')) is int and receipt.get('schema') == 1, 'invalid receipt schema')
     require(receipt.get('source_commit') == source and SHA.fullmatch(source), 'source mismatch')
     require(receipt.get('tag') == tag and TAG.fullmatch(tag), 'tag mismatch')
     require(receipt.get('release_id') == release_id, 'receipt release mismatch')
-    boundary(release, release_id, tag)
+    boundary(release, release_id, tag, state)
+    require(not extra or state != 'draft', 'a draft has no attestation assets')
     assets = inventory(release)
     receipt_assets = receipt.get('assets')
     required = set(names(tag) + [name + '.sig' for name in names(tag)] + ['latest.json', f'echo_{tag[1:]}_aarch64.dmg'])
     require(type(receipt_assets) is dict and required <= set(receipt_assets), 'incomplete artifact set')
-    require(type(receipt_assets) is dict and set(assets) == set(receipt_assets) | {RECEIPT},
+    require(type(receipt_assets) is dict and not set(extra) & (set(receipt_assets) | {RECEIPT}),
+            'attestation asset overlaps the receipt')
+    require(type(receipt_assets) is dict and set(assets) == set(receipt_assets) | {RECEIPT} | set(extra),
             'asset inventory changed')
     for name, expected in receipt_assets.items():
         require(type(expected) is dict and type(expected.get('sha256')) is str and HASH.fullmatch(expected['sha256']),
@@ -193,7 +219,7 @@ def seal(args):
     require(SHA.fullmatch(args.source_commit) and TAG.fullmatch(args.tag), 'invalid source/tag')
     canonical(args.repo, args.release_id, args.tag)
     release = api(args.repo, f'releases/{args.release_id}')
-    boundary(release, args.release_id, args.tag)
+    boundary(release, args.release_id, args.tag, 'draft')
     assets = inventory(release)
     require(RECEIPT not in assets, 'sealed release cannot be resealed')
     evidence = json.loads(args.updater_evidence)
@@ -221,7 +247,7 @@ def seal(args):
     subprocess.run([sys.executable, 'scripts/upload-release-asset.py', args.repo,
                     str(args.release_id), RECEIPT, str(path)], check=True, stdout=subprocess.PIPE, timeout=120)
     final = api(args.repo, f'releases/{args.release_id}')
-    validate_receipt(receipt, final, args.source_commit, args.tag, args.release_id)
+    validate_receipt(receipt, final, args.source_commit, args.tag, args.release_id, 'draft')
     downloaded = args.directory / 'receipt-readback.json'
     download(args.repo, inventory(final)[RECEIPT], downloaded)
     require(digest(downloaded) == digest(path), 'receipt changed during seal')
@@ -231,18 +257,19 @@ def seal(args):
 def verify(args):
     require(SHA.fullmatch(args.source_commit) and TAG.fullmatch(args.tag) and HASH.fullmatch(args.receipt_sha256),
             'invalid manual promotion pins')
+    state, extra = STAGES.get(args.stage), stage_assets(args.stage, args.tag)
     require(not args.directory.exists(), 'verification directory must be fresh')
     args.directory.mkdir(parents=True)
     canonical(args.repo, args.release_id, args.tag)
     release = api(args.repo, f'releases/{args.release_id}')
-    boundary(release, args.release_id, args.tag)
+    boundary(release, args.release_id, args.tag, state)
     assets = inventory(release)
     require(RECEIPT in assets and assets[RECEIPT]['size'] <= 1024**2, 'receipt missing/oversize')
     path = args.directory / RECEIPT
     download(args.repo, assets[RECEIPT], path)
     require(digest(path) == args.receipt_sha256, 'manual receipt hash mismatch')
     receipt = json.loads(path.read_text())
-    validate_receipt(receipt, release, args.source_commit, args.tag, args.release_id)
+    validate_receipt(receipt, release, args.source_commit, args.tag, args.release_id, state, extra)
     run = api(args.repo, f'actions/runs/{receipt["run_id"]}')
     # Per-attempt endpoint, all pages; never silently accept a truncated matrix.
     result = subprocess.run(['gh', 'api', '--paginate', '--slurp',
@@ -266,7 +293,7 @@ def verify(args):
     require(evidence['public_key_sha256'] == receipt['public_key_sha256'], 'source updater key mismatch')
     # Compare final inventory again after long downloads/crypto checks.
     final = api(args.repo, f'releases/{args.release_id}')
-    validate_receipt(receipt, final, args.source_commit, args.tag, args.release_id)
+    validate_receipt(receipt, final, args.source_commit, args.tag, args.release_id, state, extra)
     require(inventory(final)[RECEIPT] == assets[RECEIPT], 'receipt asset replaced')
     print('held stable receipt, build matrix, manifest, asset IDs/hashes and all four signatures verified')
     canonical(args.repo, args.release_id, args.tag)
@@ -274,7 +301,7 @@ def verify(args):
 
 
 
-def verify_latest(args, receipt, verified_assets):
+def verify_latest(args, receipt, verified_assets, extra=frozenset()):
     # GitHub's Latest route may lag the numeric release PATCH. Read-only retry;
     # a timeout/mismatch never triggers another write or reports success.
     for attempt in range(5):
@@ -284,12 +311,47 @@ def verify_latest(args, receipt, verified_assets):
                     latest.get('draft') is False and latest.get('prerelease') is False,
                     'Latest identity/channel mismatch')
             require(inventory(latest) == verified_assets, 'Latest asset inventory changed')
-            validate_receipt(receipt, dict(latest, draft=True), args.source_commit, args.tag, args.release_id)
+            validate_receipt(receipt, latest, args.source_commit, args.tag, args.release_id, 'published', extra)
             return
         except (ValueError, subprocess.SubprocessError):
             if attempt < 4:
                 time.sleep(2)
     raise ValueError('Latest publication readback did not converge to the approved release')
+
+
+def publish_prerelease(args, receipt, verified_assets):
+    """Publish the sealed draft as a prerelease that is not Latest; attestation follows."""
+    result = api(args.repo, f'releases/{args.release_id}', '-X', 'PATCH',
+                 '-f', f'tag_name={args.tag}', '-F', 'draft=false', '-F', 'prerelease=true', '-f', 'make_latest=false')
+    require(result.get('id') == args.release_id and result.get('tag_name') == args.tag and
+            result.get('draft') is False and result.get('prerelease') is True,
+            'prerelease readback failed')
+    require(inventory(result) == verified_assets == inventory(api(args.repo, f'releases/{args.release_id}')),
+            'prerelease asset readback changed')
+    validate_receipt(receipt, result, args.source_commit, args.tag, args.release_id, 'prerelease')
+    try:
+        latest = api(args.repo, 'releases/latest', timeout=20)
+    except subprocess.CalledProcessError as error:
+        require(b'HTTP 404' in (error.stderr or b''), 'Latest readback failed')
+        latest = {}
+    require(latest.get('id') != args.release_id, 'prerelease became Latest')
+    print('published same verified bytes as a prerelease; Latest unchanged; no rebuild/upload')
+
+
+def publish_stable(args, receipt, verified_assets):
+    """Mark exactly the attested prerelease as Latest."""
+    extra = attestation_names(args.tag)
+    result = api(args.repo, f'releases/{args.release_id}', '-X', 'PATCH',
+                 '-f', f'tag_name={args.tag}', '-F', 'draft=false', '-F', 'prerelease=false', '-f', 'make_latest=true')
+    require(result.get('id') == args.release_id and result.get('tag_name') == args.tag and
+            result.get('draft') is False and result.get('prerelease') is False,
+            'publication readback failed')
+    require(inventory(result) == verified_assets == inventory(api(args.repo, f'releases/{args.release_id}')),
+            'publication asset readback changed')
+    # Receipt assets, attestation assets and receipt identity remain identical; no asset mutation occurs here.
+    validate_receipt(receipt, result, args.source_commit, args.tag, args.release_id, 'published', extra)
+    verify_latest(args, receipt, verified_assets, extra)
+    print('published same verified stable bytes as GitHub Latest; no rebuild/upload')
 
 
 def main():
@@ -305,8 +367,10 @@ def main():
     parser.add_argument('--updater-evidence')
     parser.add_argument('--receipt-sha256')
     parser.add_argument('--config', type=Path)
+    parser.add_argument('--stage', choices=tuple(STAGES))
     args = parser.parse_args()
     require(own_repo(args.repo) and args.release_id > 0, 'invalid repository/release')
+    require(args.action == 'seal' or args.stage in STAGES, 'promotion stage required')
     if args.action == 'seal':
         seal(args)
     else:
@@ -322,18 +386,10 @@ def main():
                 require(os.environ.get(variable) == receipt['assets'][name]['sha256'],
                         'native trust hash missing/mismatched')
             require_newer_than_latest(args.repo, args.tag)
-            result = api(args.repo, f'releases/{args.release_id}', '-X', 'PATCH',
-                         '-f', f'tag_name={args.tag}', '-F', 'draft=false', '-F', 'prerelease=false', '-f', 'make_latest=true')
-            require(result.get('id') == args.release_id and result.get('tag_name') == args.tag and
-                    result.get('draft') is False and result.get('prerelease') is False,
-                    'publication readback failed')
-            require(inventory(result) == verified_assets == inventory(api(args.repo, f'releases/{args.release_id}')),
-                    'publication asset readback changed')
-            # Receipt assets and receipt identity remain identical; no asset mutation occurs here.
-            published = dict(result, draft=True)
-            validate_receipt(receipt, published, args.source_commit, args.tag, args.release_id)
-            verify_latest(args, receipt, verified_assets)
-            print('published same verified stable bytes as GitHub Latest; no rebuild/upload')
+            if args.stage == 'prerelease':
+                publish_prerelease(args, receipt, verified_assets)
+            else:
+                publish_stable(args, receipt, verified_assets)
     return 0
 
 if __name__ == '__main__':

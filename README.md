@@ -68,18 +68,32 @@ After all build jobs succeed, record the numeric draft ID, exact source SHA and
 independently read back the SHA-256 of `held-stable-receipt.json`. This receipt
 pins the build run/attempt, workflow revision, complete asset IDs/sizes/hashes,
 source and updater public key. Native device acceptance must use those exact
-held binaries. **Only after explicit release approval**, manually dispatch
-`promote-stable.yml` with those pins and the same version label. It independently
-checks the completed canonical four-platform build, all asset bytes, IDs,
-manifest and four cryptographic signatures; v1+ also repeats the native trust
-gates. It publishes the same files without rebuilding, replacing or uploading
-any assets. Create the matching private source tag only after published-release
-readback succeeds; the poller will then see the existing release and do nothing.
+held binaries. Promotion then runs `promote-stable.yml` twice with those pins and
+the same version label, once per `stage`:
+
+1. `stage: prerelease` starts only from the held draft. It independently checks
+   the completed canonical four-platform build, all asset bytes, IDs, manifest
+   and four cryptographic signatures, and repeats the native trust gates (macOS
+   always, Windows for v1+). It publishes the same files as a prerelease that is
+   not Latest (`draft=false`, `prerelease=true`, `make_latest=false`), so no
+   update reaches users, and then runs `store-attestation.yml`.
+2. `stage: stable` (**only after explicit release approval**) starts only from
+   exactly that prerelease. Its publish job waits for an approval in the
+   protected `release-signing` environment. It repeats every check above. Besides the sealed
+   receipt inventory, which must be unchanged by ID, size and hash, the release
+   must contain exactly the attestation assets: `attest-macos-<v>.json`,
+   `attest-windows-<v>.json`, each with `.sig`, and `echo_<v>_aarch64.dmg.sig`.
+   Any other added or missing file is refused. It then sets
+   `prerelease=false` and `make_latest=true` and reads Latest back.
+
+Neither stage rebuilds, replaces or uploads release assets. Create the matching
+private source tag only after the stable readback succeeds; the poller will then
+see the existing release and do nothing.
 
 ### Store attestations
 
 The Store-Importer uses signed attestations for macOS and Windows downloads.
-After Stable publication, `store-attestation.yml` verifies every native asset
+After the prerelease stage, `store-attestation.yml` verifies every native asset
 and attaches an `attest-<platform>-<version>.json` and its `.sig` for each
 platform that passes. It also attaches a verified Tauri updater `.sig` for each
 DMG covered by the macOS attestation. A failed platform verification fails the

@@ -1,11 +1,20 @@
 name: Promote held Stable (same bytes)
 
-# Manual final step only after independent review/native acceptance; no build/tag.
+# Manual steps only after independent review/native acceptance; no build/tag.
+# Stage prerelease publishes the held draft as a prerelease that is not Latest and attaches
+# store attestations. Stage stable starts only from that prerelease and marks it Latest.
 on:
   workflow_dispatch:
     inputs:
+      stage:
+        description: "prerelease (from the held draft) or stable (from that prerelease)"
+        required: true
+        type: choice
+        options:
+          - prerelease
+          - stable
       release_id:
-        description: "Reviewed numeric held draft ID"
+        description: "Reviewed numeric held release ID"
         required: true
       source_commit:
         description: "Reviewed exact 40-character private source commit"
@@ -34,6 +43,8 @@ jobs:
     outputs:
       requires_platform_trust: ${{ steps.policy.outputs.requires_platform_trust }}
       requires_macos_trust: ${{ steps.policy.outputs.requires_macos_trust }}
+      release_draft: ${{ steps.policy.outputs.release_draft }}
+      release_prerelease: ${{ steps.policy.outputs.release_prerelease }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Install Minisign
@@ -42,7 +53,15 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           TAG: ${{ inputs.release_tag }}
-        run: bash scripts/release_policy.sh workflow_dispatch "$SOURCE_COMMIT" "$TAG" draft_stable >> "$GITHUB_OUTPUT"
+          STAGE: ${{ inputs.stage }}
+        run: |
+          set -euo pipefail
+          case "$STAGE" in
+            prerelease) printf 'release_draft=true\nrelease_prerelease=false\n' >> "$GITHUB_OUTPUT" ;;
+            stable) printf 'release_draft=false\nrelease_prerelease=true\n' >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::unknown promotion stage"; exit 1 ;;
+          esac
+          bash scripts/release_policy.sh workflow_dispatch "$SOURCE_COMMIT" "$TAG" draft_stable >> "$GITHUB_OUTPUT"
       - name: Checkout exact private source and assert version
         env:
           DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
@@ -70,7 +89,7 @@ jobs:
           versions.append(tomllib.loads((root/'src-tauri/Cargo.toml').read_text())['package']['version'])
           assert all(v == expected for v in versions), 'source version mismatch'
           PYTHON
-      - name: Reverify held draft without any asset writes
+      - name: Reverify held release without any asset writes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -78,10 +97,11 @@ jobs:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           TAG: ${{ inputs.release_tag }}
           RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
+          STAGE: ${{ inputs.stage }}
         run: |
           set -euo pipefail
           bash scripts/run-confidential.sh python3 scripts/held-stable.py verify --repo "$REPO" --release-id "$RELEASE_ID" \
-            --source-commit "$SOURCE_COMMIT" --tag "$TAG" --receipt-sha256 "$RECEIPT_SHA256" \
+            --source-commit "$SOURCE_COMMIT" --tag "$TAG" --receipt-sha256 "$RECEIPT_SHA256" --stage "$STAGE" \
             --config _source/src-tauri/tauri.conf.json --directory "${RUNNER_TEMP}/held-stable-verify"
 
   verify_macos_platform_trust:
@@ -107,7 +127,8 @@ jobs:
           REPO: ${{ github.repository }}
           RELEASE_ID: ${{ inputs.release_id }}
           TAG: ${{ inputs.release_tag }}
-          PRERELEASE: "false"
+          PRERELEASE: ${{ needs.proof.outputs.release_prerelease }}
+          DRAFT: ${{ needs.proof.outputs.release_draft }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_SIGNING_AUTHORITY: ${{ vars.APPLE_SIGNING_AUTHORITY }}
         run: |
@@ -115,7 +136,7 @@ jobs:
           [ -n "$APPLE_TEAM_ID" ] || { echo "::error::repository variable APPLE_TEAM_ID is required for macOS releases"; exit 1; }
           [ -n "$APPLE_SIGNING_AUTHORITY" ] || { echo "::error::repository variable APPLE_SIGNING_AUTHORITY is required for macOS releases"; exit 1; }
           source scripts/release-assets.sh
-          release_assets_load "$REPO" "$RELEASE_ID" "$TAG" "$PRERELEASE"
+          release_assets_load "$REPO" "$RELEASE_ID" "$TAG" "$PRERELEASE" "$DRAFT"
 
           work_dir=$(mktemp -d "${RUNNER_TEMP}/echo-macos-download.XXXXXX")
           version="${TAG#v}"
@@ -143,20 +164,21 @@ jobs:
       arm64_sha256: ${{ steps.verify.outputs.arm64_sha256 }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - name: Download exact artifacts from canonical draft
+      - name: Download exact artifacts from canonical release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RELEASE_ID: ${{ inputs.release_id }}
           TAG: ${{ inputs.release_tag }}
-          PRERELEASE: "false"
+          PRERELEASE: ${{ needs.proof.outputs.release_prerelease }}
+          DRAFT: ${{ needs.proof.outputs.release_draft }}
           WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
         run: |
           set -euo pipefail
           [ -n "$WINDOWS_PUBLISHER" ] || { echo "::error::repository variable WINDOWS_PUBLISHER is required for v1+"; exit 1; }
           source scripts/release-assets.sh
-          release_assets_load "$REPO" "$RELEASE_ID" "$TAG" "$PRERELEASE"
+          release_assets_load "$REPO" "$RELEASE_ID" "$TAG" "$PRERELEASE" "$DRAFT"
 
           mkdir .platform-trust
           version="${TAG#v}"
@@ -182,9 +204,22 @@ jobs:
           "arm64_sha256=$arm64Hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
 
+  stable_approval:
+    needs: proof
+    if: inputs.stage == 'stable'
+    runs-on: ubuntu-24.04
+    # Required reviewers of this environment approve marking the prerelease Latest.
+    environment: release-signing
+    permissions: {}
+    steps:
+      - name: Record the approval for the stable stage
+        run: echo "stable stage approved"
+
   publish:
-    needs: [proof, verify_macos_platform_trust, verify_windows_platform_trust]
-    if: always() && needs.proof.result == 'success'
+    needs: [proof, verify_macos_platform_trust, verify_windows_platform_trust, stable_approval]
+    if: >-
+      always() && needs.proof.result == 'success' &&
+      (inputs.stage == 'prerelease' || needs.stable_approval.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -245,13 +280,14 @@ jobs:
           versions.append(tomllib.loads((root/'src-tauri/Cargo.toml').read_text())['package']['version'])
           assert all(v == expected for v in versions), 'source version mismatch'
           PYTHON
-      - name: Reverify held draft without any asset writes
+      - name: Reverify held release and publish this stage without asset writes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RELEASE_ID: ${{ inputs.release_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           TAG: ${{ inputs.release_tag }}
+          STAGE: ${{ inputs.stage }}
           NATIVE_MAC_APP: ${{ needs.verify_macos_platform_trust.outputs.app_archive_sha256 }}
           NATIVE_MAC_DMG: ${{ needs.verify_macos_platform_trust.outputs.dmg_sha256 }}
           NATIVE_WIN64: ${{ needs.verify_windows_platform_trust.outputs.x64_sha256 }}
@@ -260,12 +296,14 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/run-confidential.sh python3 scripts/held-stable.py publish --repo "$REPO" --release-id "$RELEASE_ID" \
-            --source-commit "$SOURCE_COMMIT" --tag "$TAG" --receipt-sha256 "$RECEIPT_SHA256" \
+            --source-commit "$SOURCE_COMMIT" --tag "$TAG" --receipt-sha256 "$RECEIPT_SHA256" --stage "$STAGE" \
             --config _source/src-tauri/tauri.conf.json --directory "${RUNNER_TEMP}/held-stable-publish"
 
   attest:
     needs: publish
     uses: ./.github/workflows/store-attestation.yml
+    # Only the prerelease stage attaches attestations; the stable stage accepts exactly those.
+    if: inputs.stage == 'prerelease'
     permissions:
       contents: write
     with:

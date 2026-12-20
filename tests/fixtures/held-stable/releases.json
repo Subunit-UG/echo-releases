@@ -1,0 +1,344 @@
+{
+ "_comment": "Read-only snapshot of two public releases: v0.6.139 is a sealed held draft, v0.6.140 is the published release after store attestation. Only fields used by scripts/held-stable.py are kept.",
+ "attested": {
+  "receipt": {
+   "assets": {
+    "echo_0.6.140_aarch64.dmg": {
+     "id": 905012355,
+     "sha256": "f4157be8547043f319fc82f532ab2e6be392f39350f0051f1420c32ab5830b89",
+     "size": 26152433
+    },
+    "echo_0.6.140_amd64.AppImage": {
+     "id": 905007682,
+     "sha256": "49bdf725beeff9b9448a97ac13ba78795461c56fe78b81d1d6c4d3eaed8a721f",
+     "size": 101542392
+    },
+    "echo_0.6.140_amd64.AppImage.sig": {
+     "id": 905007934,
+     "sha256": "c2226f966bb06b3a781de3cfbe1e44f39998b25baef2b88d9e3444f83d905c86",
+     "size": 416
+    },
+    "echo_0.6.140_arm64-setup.exe": {
+     "id": 905015741,
+     "sha256": "1a49a2642a52e7e5d9b3a11fb0c50d2d33f5ffdfec21b643bc2ec2567c538414",
+     "size": 13725696
+    },
+    "echo_0.6.140_arm64-setup.exe.sig": {
+     "id": 905015815,
+     "sha256": "548747c21d39236d8eb9f1f2b1a8c667a003838495e027953613498acdcf7633",
+     "size": 420
+    },
+    "echo_0.6.140_x64-setup.exe": {
+     "id": 905037578,
+     "sha256": "1647d755333dc3bf48a69f520f1ed25feeaea0279b34352881a934b1d49810b3",
+     "size": 18211712
+    },
+    "echo_0.6.140_x64-setup.exe.sig": {
+     "id": 905037646,
+     "sha256": "f5eb324bb24cc585ab729f94bb606c5de7c302451fc4cbd98f5ca2823019e490",
+     "size": 416
+    },
+    "echo_aarch64.app.tar.gz": {
+     "id": 905009789,
+     "sha256": "b579b5622bf0fed8014afac865b1a0671d24a0f3ccd13cac1491464eb68e26fc",
+     "size": 25279290
+    },
+    "echo_aarch64.app.tar.gz.sig": {
+     "id": 905009896,
+     "sha256": "ddeb2d45c4e8c04adc54c7aeb7d724d97ef1c9c48d7e14e3cf97187a3dbc1bcc",
+     "size": 400
+    },
+    "latest.json": {
+     "id": 905040672,
+     "sha256": "e7d49c6bb9821942d12642870257709a7c19327370459b7ed85d4b6813857bb9",
+     "size": 4765
+    }
+   },
+   "public_key_sha256": "3f7d069c6147e1deccf297c4a215abde162750c54c31dddbc445756cb2b27115",
+   "release_id": 488887787,
+   "repo": "Subunit-UG/echo-releases",
+   "requires_platform_trust": false,
+   "run_attempt": 1,
+   "run_id": 50461897028,
+   "schema": 1,
+   "source_commit": "b34f52c4b96a2387755fdf395f930aae7a48857a",
+   "tag": "v0.6.140",
+   "workflow_commit": "4b1d03c97c06412cf21bf351c877442c6024a7b1"
+  },
+  "release": {
+   "assets": [
+    {
+     "digest": "sha256:c03ae287c2379c1e4dca4da5d5ccde6ed6f17a198bf637ec51e704b8943cebf2",
+     "id": 905674822,
+     "name": "attest-macos-0.6.140.json",
+     "size": 376,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:1b0726d9da24475fe88d7c4323733542669083f4bf4467c1129f4f6045262596",
+     "id": 905674779,
+     "name": "attest-macos-0.6.140.json.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:165a2d36520f63c288cb074fa69bca2e6a9ac35c1e8e8f1f568560c8e510792c",
+     "id": 905674891,
+     "name": "attest-windows-0.6.140.json",
+     "size": 388,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:7974bd66ac0742531fcb848283e2e52070cc679a69cbd73f7535e41a467d0a49",
+     "id": 905674863,
+     "name": "attest-windows-0.6.140.json.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:f4157be8547043f319fc82f532ab2e6be392f39350f0051f1420c32ab5830b89",
+     "id": 905012355,
+     "name": "echo_0.6.140_aarch64.dmg",
+     "size": 26152433,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:b4e06f443d2f9a0090bc6d5c8fb0078200d706cac3fb6a49e0046409535b9522",
+     "id": 905674705,
+     "name": "echo_0.6.140_aarch64.dmg.sig",
+     "size": 412,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:49bdf725beeff9b9448a97ac13ba78795461c56fe78b81d1d6c4d3eaed8a721f",
+     "id": 905007682,
+     "name": "echo_0.6.140_amd64.AppImage",
+     "size": 101542392,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:c2226f966bb06b3a781de3cfbe1e44f39998b25baef2b88d9e3444f83d905c86",
+     "id": 905007934,
+     "name": "echo_0.6.140_amd64.AppImage.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:1a49a2642a52e7e5d9b3a11fb0c50d2d33f5ffdfec21b643bc2ec2567c538414",
+     "id": 905015741,
+     "name": "echo_0.6.140_arm64-setup.exe",
+     "size": 13725696,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:548747c21d39236d8eb9f1f2b1a8c667a003838495e027953613498acdcf7633",
+     "id": 905015815,
+     "name": "echo_0.6.140_arm64-setup.exe.sig",
+     "size": 420,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:1647d755333dc3bf48a69f520f1ed25feeaea0279b34352881a934b1d49810b3",
+     "id": 905037578,
+     "name": "echo_0.6.140_x64-setup.exe",
+     "size": 18211712,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:f5eb324bb24cc585ab729f94bb606c5de7c302451fc4cbd98f5ca2823019e490",
+     "id": 905037646,
+     "name": "echo_0.6.140_x64-setup.exe.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:b579b5622bf0fed8014afac865b1a0671d24a0f3ccd13cac1491464eb68e26fc",
+     "id": 905009789,
+     "name": "echo_aarch64.app.tar.gz",
+     "size": 25279290,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:ddeb2d45c4e8c04adc54c7aeb7d724d97ef1c9c48d7e14e3cf97187a3dbc1bcc",
+     "id": 905009896,
+     "name": "echo_aarch64.app.tar.gz.sig",
+     "size": 400,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:e6a25a2c217f9d8d6e3e5512003c46b668cbdc7baee3979261c06fdb18821e93",
+     "id": 905040830,
+     "name": "held-stable-receipt.json",
+     "size": 2128,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:e7d49c6bb9821942d12642870257709a7c19327370459b7ed85d4b6813857bb9",
+     "id": 905040672,
+     "name": "latest.json",
+     "size": 4765,
+     "state": "uploaded"
+    }
+   ],
+   "body": "ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=50461897028",
+   "draft": false,
+   "id": 488887787,
+   "prerelease": false,
+   "published_at": "2026-12-19T11:21:24Z",
+   "tag_name": "v0.6.140"
+  }
+ },
+ "draft": {
+  "receipt": {
+   "assets": {
+    "echo_0.6.139_aarch64.dmg": {
+     "id": 904665482,
+     "sha256": "d7e37ed895819efeeff83edd0a2bf3fc2eb2bf3272da884b741de4bffa35c705",
+     "size": 26007859
+    },
+    "echo_0.6.139_amd64.AppImage": {
+     "id": 904668538,
+     "sha256": "841c67c41c17bb95af283decf6ff337d37b9964246a9517d970639afc42ba934",
+     "size": 101571064
+    },
+    "echo_0.6.139_amd64.AppImage.sig": {
+     "id": 904668767,
+     "sha256": "946fa139b28711f67ab7d478ddf42360fb8362bd3ace63e9d5fa0c930cd095bd",
+     "size": 416
+    },
+    "echo_0.6.139_arm64-setup.exe": {
+     "id": 904677423,
+     "sha256": "dccc88445eba4e6f75e8e08636d2bcf47f397fc564312f77cc8fba1a8838b511",
+     "size": 13708456
+    },
+    "echo_0.6.139_arm64-setup.exe.sig": {
+     "id": 904677485,
+     "sha256": "99a52fda098ae0f7983a1228d3c1328dc4b26bb9ab2bfe30687ca68a784daa93",
+     "size": 420
+    },
+    "echo_0.6.139_x64-setup.exe": {
+     "id": 904684982,
+     "sha256": "76a7a9b34ce096673c2c58cf7988e29eeed720bec27f1dc7c43420ec93447140",
+     "size": 18172928
+    },
+    "echo_0.6.139_x64-setup.exe.sig": {
+     "id": 904685089,
+     "sha256": "02a8a7bf6a156637c67a5fa70076db01ba5206015827dbae226aa33682a87bd7",
+     "size": 416
+    },
+    "echo_aarch64.app.tar.gz": {
+     "id": 904663613,
+     "sha256": "cd94dbf4c1066e702d18d3808852a48a687a38a853eed64d6c6d569cfb479898",
+     "size": 25113237
+    },
+    "echo_aarch64.app.tar.gz.sig": {
+     "id": 904663761,
+     "sha256": "59b891376bf2833e8ee6d77b8c0e98b5677f06431f207a23e1e5812e4727632d",
+     "size": 400
+    },
+    "latest.json": {
+     "id": 904689098,
+     "sha256": "0e11f77f66c6b293542f8f805d38232113b0f436848e0967848acc177aa9d6f7",
+     "size": 4765
+    }
+   },
+   "public_key_sha256": "3f7d069c6147e1deccf297c4a215abde162750c54c31dddbc445756cb2b27115",
+   "release_id": 488821581,
+   "repo": "Subunit-UG/echo-releases",
+   "requires_platform_trust": false,
+   "run_attempt": 1,
+   "run_id": 50451498877,
+   "schema": 1,
+   "source_commit": "03c90d1c5f6e3eadc75e498534c45a5d8c4137fc",
+   "tag": "v0.6.139",
+   "workflow_commit": "4b1d03c97c06412cf21bf351c877442c6024a7b1"
+  },
+  "release": {
+   "assets": [
+    {
+     "digest": "sha256:d7e37ed895819efeeff83edd0a2bf3fc2eb2bf3272da884b741de4bffa35c705",
+     "id": 904665482,
+     "name": "echo_0.6.139_aarch64.dmg",
+     "size": 26007859,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:841c67c41c17bb95af283decf6ff337d37b9964246a9517d970639afc42ba934",
+     "id": 904668538,
+     "name": "echo_0.6.139_amd64.AppImage",
+     "size": 101571064,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:946fa139b28711f67ab7d478ddf42360fb8362bd3ace63e9d5fa0c930cd095bd",
+     "id": 904668767,
+     "name": "echo_0.6.139_amd64.AppImage.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:dccc88445eba4e6f75e8e08636d2bcf47f397fc564312f77cc8fba1a8838b511",
+     "id": 904677423,
+     "name": "echo_0.6.139_arm64-setup.exe",
+     "size": 13708456,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:99a52fda098ae0f7983a1228d3c1328dc4b26bb9ab2bfe30687ca68a784daa93",
+     "id": 904677485,
+     "name": "echo_0.6.139_arm64-setup.exe.sig",
+     "size": 420,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:76a7a9b34ce096673c2c58cf7988e29eeed720bec27f1dc7c43420ec93447140",
+     "id": 904684982,
+     "name": "echo_0.6.139_x64-setup.exe",
+     "size": 18172928,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:02a8a7bf6a156637c67a5fa70076db01ba5206015827dbae226aa33682a87bd7",
+     "id": 904685089,
+     "name": "echo_0.6.139_x64-setup.exe.sig",
+     "size": 416,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:cd94dbf4c1066e702d18d3808852a48a687a38a853eed64d6c6d569cfb479898",
+     "id": 904663613,
+     "name": "echo_aarch64.app.tar.gz",
+     "size": 25113237,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:59b891376bf2833e8ee6d77b8c0e98b5677f06431f207a23e1e5812e4727632d",
+     "id": 904663761,
+     "name": "echo_aarch64.app.tar.gz.sig",
+     "size": 400,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:6f99313da58225606468bf3524783b078364283243663549029423a50a5a079f",
+     "id": 904689283,
+     "name": "held-stable-receipt.json",
+     "size": 2128,
+     "state": "uploaded"
+    },
+    {
+     "digest": "sha256:0e11f77f66c6b293542f8f805d38232113b0f436848e0967848acc177aa9d6f7",
+     "id": 904689098,
+     "name": "latest.json",
+     "size": 4765,
+     "state": "uploaded"
+    }
+   ],
+   "body": "ECHO_HELD_STABLE_V1\nECHO_RESERVED_BY_RUN=50451498877",
+   "draft": true,
+   "id": 488821581,
+   "prerelease": false,
+   "published_at": null,
+   "tag_name": "v0.6.139"
+  }
+ }
+}
