@@ -83,7 +83,11 @@ the same version label, once per `stage`:
    receipt inventory, which must be unchanged by ID, size and hash, the release
    must contain exactly the attestation assets: `attest-macos-<v>.json`,
    `attest-windows-<v>.json`, each with `.sig`, and `echo_<v>_aarch64.dmg.sig`.
-   Any other added or missing file is refused. It then sets
+   Any other added or missing file is refused. It downloads these assets,
+   checks every signature with minisign against the updater key whose hash the
+   receipt records (the DMG signature over the receipt-verified DMG bytes), and
+   requires each attestation to name exactly the receipt sizes and hashes of
+   the native assets it covers. It then sets
    `prerelease=false` and `make_latest=true` and reads Latest back.
 
 Neither stage rebuilds, replaces or uploads release assets. Create the matching

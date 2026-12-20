@@ -38,6 +38,13 @@ def require(value, message):
         raise ValueError(message)
 
 
+def load_script(filename):
+    spec = importlib.util.spec_from_file_location(Path(filename).stem.replace('-', '_'),
+                                                  Path(__file__).with_name(filename))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
 def version_of(tag):
     match = TAG.fullmatch(tag) if type(tag) is str else None
     require(match, f'unparseable stable tag {tag!r}')
@@ -284,21 +291,63 @@ def verify(args):
     # that same name. Bind URLs to the receipt, not to today's name, so a draft built
     # before the org move keeps its exact old-owner URLs (GitHub redirects them).
     check_manifest(json.loads((args.directory / 'latest.json').read_text()), args.tag, receipt['repo'], args.directory)
-    spec = importlib.util.spec_from_file_location('updater', Path(__file__).with_name('verify-updater-signatures.py'))
-    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    module = load_script('verify-updater-signatures.py')
     pairs = [(('echo.app.tar.gz' if i == 0 else name), str(args.directory / name),
               str(args.directory / (name + '.sig'))) for i, name in enumerate(names(args.tag))]
     evidence = module.verify(argparse.Namespace(config=args.config, pair=pairs,
                                                evidence_dir=args.directory / 'minisign'))
     require(evidence['public_key_sha256'] == receipt['public_key_sha256'], 'source updater key mismatch')
+    if extra:
+        verify_attestations(args, receipt, assets)
     # Compare final inventory again after long downloads/crypto checks.
     final = api(args.repo, f'releases/{args.release_id}')
     validate_receipt(receipt, final, args.source_commit, args.tag, args.release_id, state, extra)
     require(inventory(final)[RECEIPT] == assets[RECEIPT], 'receipt asset replaced')
+    require(inventory(final) == assets, 'asset replaced during verification')
     print('held stable receipt, build matrix, manifest, asset IDs/hashes and all four signatures verified')
     canonical(args.repo, args.release_id, args.tag)
     return receipt, assets
 
+
+
+def check_signature(updater, public_key, path, signature):
+    """One Tauri updater signature over exactly this file name, checked by minisign."""
+    decoded = signature.with_name(signature.name + '.minisig')
+    decoded.write_bytes(updater.decode_signature(signature, path.name))
+    result = subprocess.run(['minisign', '-V', '-q', '-p', str(public_key), '-m', str(path), '-x', str(decoded)],
+                            capture_output=True, timeout=120)
+    require(result.returncode == 0, f'signature rejected: {signature.name}')
+
+
+def check_attestation(attestation, payload, platform, version, receipt):
+    """The attestation is well formed and names exactly the receipt size and hash of each native asset it covers."""
+    document = attestation.decode_document(payload)
+    attestation.validate(document, platform, version)
+    covered = {name: item for name, item in receipt['assets'].items() if attestation.native_name(name, platform)}
+    require({entry['name']: (entry['size'], entry['sha256']) for entry in document['assets']} ==
+            {name: (item['size'], item['sha256']) for name, item in covered.items()},
+            f'{platform} attestation does not name exactly the receipt hashes')
+
+
+def verify_attestations(args, receipt, assets):
+    """Download the attestation assets, check each signature with the receipt's updater key, and bind
+    every attestation to the receipt hashes. The disk image was already verified against the receipt."""
+    updater, attestation = load_script('verify-updater-signatures.py'), load_script('store_attestation.py')
+    version = args.tag[1:]
+    directory = args.directory / 'attestation'
+    directory.mkdir()
+    for name in sorted(attestation_names(args.tag)):
+        download(args.repo, assets[name], directory / name)
+    public_key = directory / 'updater.pub'
+    public_key.write_bytes(updater.decode_public_key(args.config))
+    require(digest(public_key) == receipt['public_key_sha256'], 'attestation key differs from the receipt key')
+    dmg = f'echo_{version}_aarch64.dmg'  # downloaded and checked against the receipt hash in verify()
+    documents = {platform: attestation.document_name(platform, version) for platform in ('macos', 'windows')}
+    for name in documents.values():
+        check_signature(updater, public_key, directory / name, directory / (name + '.sig'))
+    check_signature(updater, public_key, args.directory / dmg, directory / (dmg + '.sig'))
+    for platform, name in documents.items():
+        check_attestation(attestation, (directory / name).read_bytes(), platform, version, receipt)
 
 
 def verify_latest(args, receipt, verified_assets, extra=frozenset()):

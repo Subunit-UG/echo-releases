@@ -1,6 +1,7 @@
 """Two promotion stages: prerelease from the held draft, stable from the attested prerelease."""
 from pathlib import Path
 import argparse
+import base64
 import contextlib
 import copy
 import hashlib
@@ -8,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -167,6 +169,7 @@ class FakeReleases:
         self.prerelease_becomes_latest = False
         self.ignore_make_latest = False
         self.response_without_marker = False
+        self.replace_after_patch = None
 
     def api(self, repo, route, *extra, timeout=120):
         self.calls.append((route, extra))
@@ -184,6 +187,9 @@ class FakeReleases:
                 self.latest = 'own'
             if fields['make_latest'] == 'false' and self.prerelease_becomes_latest:
                 self.latest = 'own'
+            for asset in self.release['assets']:
+                if asset['name'] == self.replace_after_patch:
+                    asset['id'] += 1
             if self.response_without_marker:
                 return dict(copy.deepcopy(self.release), body='')
         return copy.deepcopy(self.release)
@@ -259,6 +265,14 @@ class StagePublish(unittest.TestCase):
                 _, result = self.publish(stage, release, receipt, fake)
                 self.assertRegex(str(result), 'held marker')
 
+    def test_attestation_asset_replaced_after_the_patch_is_reported(self):
+        for name in sorted(held.attestation_names('v0.6.140')):
+            release, receipt = attested_prerelease()
+            fake = FakeReleases(release); fake.replace_after_patch = name
+            with self.subTest(name=name):
+                _, result = self.publish('stable', release, receipt, fake)
+                self.assertRegex(str(result), 'publication asset readback changed')
+
     def test_asset_change_during_publication_is_reported(self):
         for stage, (release, receipt) in (('prerelease', held_draft()), ('stable', attested_prerelease())):
             fake = FakeReleases(release)
@@ -279,37 +293,89 @@ class StagePublish(unittest.TestCase):
                 verify.assert_not_called(); api.assert_not_called()
 
 
-class StageVerify(unittest.TestCase):
-    """verify() end to end with synthetic bytes in the fixture's asset layout."""
+MINISIGN = shutil.which('minisign')
+UPDATER = held.load_script('verify-updater-signatures.py')
 
-    def run_verify(self, stage, *, draft, prerelease, extra=True, change=None):
-        tag, source = 'v0.6.140', 'a' * 40
+
+class Signer:
+    """A throwaway minisign key pair; signatures are encoded like the Tauri signer writes them."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.public, self.private = directory / 'key.pub', directory / 'key.sec'
+        subprocess.run(['minisign', '-G', '-W', '-p', str(self.public), '-s', str(self.private)],
+                       capture_output=True, check=True)
+        self.config = directory / 'tauri.conf.json'
+        self.config.write_text(json.dumps({'plugins': {'updater': {
+            'pubkey': base64.b64encode(self.public.read_bytes()).decode()}}}))
+        self.key_sha256 = hashlib.sha256(self.public.read_bytes()).hexdigest()
+
+    def sign(self, name, data):
+        path, raw = self.directory / 'payload', self.directory / 'payload.minisig'
+        path.write_bytes(data)
+        subprocess.run(['minisign', '-S', '-s', str(self.private), '-m', str(path), '-x', str(raw),
+                        '-t', f'timestamp:1720000000\tfile:{name}'], capture_output=True, check=True)
+        return base64.b64encode(raw.read_bytes())
+
+
+def attestation_document(platform, receipt, version):
+    covered = sorted(name for name in receipt['assets'] if store_attestation.native_name(name, platform))
+    return {'product': 'echo', 'version': version, 'platform': platform, 'timestamp': '2026-12-19T11:22:51Z',
+            'assets': [{'name': name, 'size': receipt['assets'][name]['size'],
+                        'sha256': receipt['assets'][name]['sha256']} for name in covered],
+            store_attestation.FLAGS[platform]: True}
+
+
+@unittest.skipUnless(MINISIGN, 'minisign executable required')
+class StageVerify(unittest.TestCase):
+    """verify() end to end with synthetic bytes in the fixture's asset layout and real minisign signatures."""
+
+    def run_verify(self, stage, *, draft, prerelease, extra=True, change=None, tamper=None, other_key=False,
+                   swap_after_download=None):
+        tag, source, version = 'v0.6.140', 'a' * 40, '0.6.140'
         names = held.names(tag)
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); staging = root / 'staging'; staging.mkdir()
+            root = Path(temporary); keys = root / 'keys'; keys.mkdir()
+            signer = Signer(keys)
             files = {name: b'artifact ' + name.encode() for name in names}
             files.update({name + '.sig': b'signature ' + name.encode() for name in names})
-            files[f'echo_{tag[1:]}_aarch64.dmg'] = b'dmg'
+            dmg = f'echo_{version}_aarch64.dmg'
+            files[dmg] = b'disk image bytes'
             platforms = {}
-            for name, keys in zip(names, [('darwin-aarch64', 'darwin-aarch64-app'), ('linux-x86_64', 'linux-x86_64-appimage'),
-                                          ('windows-x86_64', 'windows-x86_64-nsis'), ('windows-aarch64', 'windows-aarch64-nsis')]):
-                for key in keys:
+            for name, keys_ in zip(names, [('darwin-aarch64', 'darwin-aarch64-app'), ('linux-x86_64', 'linux-x86_64-appimage'),
+                                           ('windows-x86_64', 'windows-x86_64-nsis'), ('windows-aarch64', 'windows-aarch64-nsis')]):
+                for key in keys_:
                     platforms[key] = {'url': f'https://github.com/{REPO}/releases/download/{tag}/{name}',
                                       'signature': files[name + '.sig'].decode()}
-            files['latest.json'] = json.dumps({'version': tag[1:], 'platforms': platforms}).encode()
+            files['latest.json'] = json.dumps({'version': version, 'platforms': platforms}).encode()
             ids = {name: index + 1 for index, name in enumerate(sorted(files))}
             receipt = dict(schema=1, repo=REPO, release_id=20, tag=tag, source_commit=source, run_id=55, run_attempt=1,
-                           workflow_commit='c' * 40, requires_platform_trust=False, public_key_sha256='d' * 64,
+                           workflow_commit='c' * 40, requires_platform_trust=False, public_key_sha256=signer.key_sha256,
                            assets={name: dict(id=ids[name], size=len(data), sha256=hashlib.sha256(data).hexdigest())
                                    for name, data in files.items()})
             files[held.RECEIPT] = (json.dumps(receipt, sort_keys=True, indent=2) + '\n').encode(); ids[held.RECEIPT] = 100
             if extra:
+                attestations = {}
+                for platform in ('macos', 'windows'):
+                    document = attestation_document(platform, receipt, version)
+                    if tamper and tamper[0] == 'document':
+                        tamper[1](platform, document)
+                    attestations[store_attestation.document_name(platform, version)] = \
+                        store_attestation.encode_document(document)
+                other = None
+                if other_key:
+                    (keys / 'other').mkdir(); other = Signer(keys / 'other')
+                for name, payload in attestations.items():
+                    files[name] = payload
+                    files[name + '.sig'] = (other or signer).sign(name, payload)
+                files[dmg + '.sig'] = signer.sign(dmg, files[dmg])
                 for index, name in enumerate(sorted(held.attestation_names(tag))):
-                    files[name] = b'attestation ' + name.encode(); ids[name] = 200 + index
+                    ids[name] = 200 + index
+                if tamper and tamper[0] == 'served':
+                    tamper[1](files)
             served = dict(files)
             if change:
                 served[change] = b'replaced'
-            by_id = {ids[name]: data for name, data in served.items()}
             release = dict(id=20, tag_name=tag, draft=draft, prerelease=prerelease, body=held.MARKER,
                            assets=[dict(name=name, state='uploaded', id=ids[name], size=len(files[name])) for name in files])
             run = dict(id=55, run_attempt=1, path='.github/workflows/build.yml', event='workflow_dispatch',
@@ -318,25 +384,43 @@ class StageVerify(unittest.TestCase):
                     for host in ('ubuntu-24.04', 'windows-latest', 'windows-11-arm', 'macos-15')]
             jobs += [dict(name=name, conclusion='success') for name in
                      ('verify_updater_trust', 'verify_macos_platform_trust', 'platform_trust', 'publish')]
-            downloads = []
+            downloads, reads = [], []
+            by_id = {ids[name]: data for name, data in served.items()}
 
             def api(repo, route, *extra_args, **kwargs):
-                return copy.deepcopy({'releases/20': release, 'actions/runs/55': run}[route])
+                reads.append(route)
+                current = copy.deepcopy(release)
+                if swap_after_download and len(reads) > 1:
+                    for asset in current['assets']:
+                        if asset['name'] == swap_after_download:
+                            asset['id'] = 999
+                return copy.deepcopy({'releases/20': current, 'actions/runs/55': run}[route])
 
             def download(repo, asset, path):
-                downloads.append(asset['id']); data = by_id[asset['id']]
-                path.write_bytes(data[:asset['size']].ljust(asset['size'], b'.'))
+                downloads.append(asset['id'])
+                path.write_bytes(by_id[asset['id']])
 
-            updater = types.SimpleNamespace(verify=lambda namespace: {'public_key_sha256': 'd' * 64})
+            real_run = subprocess.run
+
+            def run_command(command, **kwargs):
+                if command[0] == 'minisign':
+                    return real_run(command, **kwargs)
+                return types.SimpleNamespace(stdout=json.dumps([{'jobs': jobs}]).encode())
+
+            def load_script(filename):
+                if filename == 'store_attestation.py':
+                    return store_attestation
+                return types.SimpleNamespace(verify=lambda namespace: {'public_key_sha256': signer.key_sha256},
+                                             decode_public_key=UPDATER.decode_public_key,
+                                             decode_signature=UPDATER.decode_signature)
+
             args = argparse.Namespace(repo=REPO, release_id=20, source_commit=source, tag=tag, directory=root / 'proof',
                                       receipt_sha256=hashlib.sha256(files[held.RECEIPT]).hexdigest(),
-                                      config=root / 'config', stage=stage)
+                                      config=signer.config, stage=stage)
             with patch.object(held, 'canonical'), patch.object(held, 'api', side_effect=api), \
                     patch.object(held, 'download', side_effect=download), \
-                    patch.object(held.subprocess, 'run',
-                                 return_value=types.SimpleNamespace(stdout=json.dumps([{'jobs': jobs}]).encode())), \
-                    patch.object(held.importlib.util, 'spec_from_file_location'), \
-                    patch.object(held.importlib.util, 'module_from_spec', return_value=updater), \
+                    patch.object(held.subprocess, 'run', side_effect=run_command), \
+                    patch.object(held, 'load_script', side_effect=load_script), \
                     contextlib.redirect_stdout(io.StringIO()):
                 try:
                     return held.verify(args), downloads
@@ -346,9 +430,10 @@ class StageVerify(unittest.TestCase):
     def test_both_stages_verify_end_to_end(self):
         result, _ = self.run_verify('prerelease', draft=True, prerelease=False, extra=False)
         self.assertNotIsInstance(result, ValueError, result)
-        result, _ = self.run_verify('stable', draft=False, prerelease=True)
+        result, downloads = self.run_verify('stable', draft=False, prerelease=True)
         self.assertNotIsInstance(result, ValueError, result)
         self.assertTrue(held.attestation_names('v0.6.140') <= set(result[1]))
+        self.assertTrue({200, 201, 202, 203, 204} <= set(downloads))
 
     def test_wrong_start_state_refuses_before_any_download(self):
         for stage, draft, prerelease, extra in (('stable', True, False, False), ('prerelease', False, True, False),
@@ -368,6 +453,85 @@ class StageVerify(unittest.TestCase):
         result, downloads = self.run_verify('stable', draft=False, prerelease=True, extra=False)
         self.assertRegex(str(result), 'asset inventory changed')
         self.assertEqual(downloads, [100])
+
+    def test_replaced_attestation_document_is_refused(self):
+        for name in ('attest-macos-0.6.140.json', 'attest-windows-0.6.140.json'):
+            with self.subTest(name=name):
+                result, _ = self.run_verify('stable', draft=False, prerelease=True, change=name)
+                self.assertRegex(str(result), f'signature rejected: {name}.sig')
+
+    def test_wrong_signatures_are_refused(self):
+        def foreign_dmg_signature(files):
+            files['echo_0.6.140_aarch64.dmg.sig'] = files['attest-macos-0.6.140.json.sig']
+        result, _ = self.run_verify('stable', draft=False, prerelease=True, tamper=('served', foreign_dmg_signature))
+        self.assertRegex(str(result), 'signed filename mismatch|signature rejected')
+        result, _ = self.run_verify('stable', draft=False, prerelease=True, other_key=True)
+        self.assertRegex(str(result), 'signature rejected: attest-')
+        result, _ = self.run_verify('stable', draft=False, prerelease=True, change='echo_0.6.140_aarch64.dmg.sig')
+        self.assertRegex(str(result), 'invalid Tauri signature|signature rejected')
+
+    def test_attestation_with_foreign_hash_or_name_is_refused(self):
+        def foreign_hash(platform, document):
+            document['assets'][0]['sha256'] = 'e' * 64
+
+        def foreign_name(platform, document):
+            document['assets'].append({'name': f'echo_extra_{platform}.dmg' if platform == 'macos'
+                                       else 'echo_extra-setup.exe', 'size': 4, 'sha256': 'e' * 64})
+
+        def missing_entry(platform, document):
+            document['assets'].pop()
+        for tamper in (foreign_hash, foreign_name, missing_entry):
+            with self.subTest(tamper=tamper.__name__):
+                result, _ = self.run_verify('stable', draft=False, prerelease=True, tamper=('document', tamper))
+                self.assertRegex(str(result), 'attestation does not name exactly the receipt hashes')
+
+    def test_attestation_format_is_validated(self):
+        def other_product(platform, document):
+            document['product'] = 'other'
+
+        def not_verified(platform, document):
+            document[store_attestation.FLAGS[platform]] = False
+        for tamper in (other_product, not_verified):
+            with self.subTest(tamper=tamper.__name__):
+                result, _ = self.run_verify('stable', draft=False, prerelease=True, tamper=('document', tamper))
+                self.assertRegex(str(result), 'attestation identity mismatch|must be true')
+
+    def test_key_must_be_the_receipt_key(self):
+        with patch.object(UPDATER, 'decode_public_key', return_value=b'untrusted comment: minisign public key\nX\n'):
+            result, _ = self.run_verify('stable', draft=False, prerelease=True)
+        self.assertRegex(str(result), 'attestation key differs from the receipt key')
+
+    def test_attestation_asset_replaced_during_verification_is_refused(self):
+        result, _ = self.run_verify('stable', draft=False, prerelease=True,
+                                    swap_after_download='attest-windows-0.6.140.json.sig')
+        self.assertRegex(str(result), 'asset replaced during verification')
+
+
+@unittest.skipUnless(MINISIGN, 'minisign executable required')
+class PublishedAttestations(unittest.TestCase):
+    """The attestation checks accept the attestations published with v0.6.140 under the repository key."""
+
+    DIRECTORY = ROOT / 'tests/fixtures/held-stable/v0.6.140'
+
+    def test_published_attestations_pass_signature_and_receipt_binding(self):
+        receipt = FIXTURE['attested']['receipt']
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            public_key = directory / 'updater.pub'
+            public_key.write_bytes(UPDATER.decode_public_key(ROOT / 'scripts/store-attestation-tauri.conf.json'))
+            self.assertEqual(hashlib.sha256(public_key.read_bytes()).hexdigest(), receipt['public_key_sha256'])
+            for platform in ('macos', 'windows'):
+                name = store_attestation.document_name(platform, '0.6.140')
+                for suffix in ('', '.sig'):
+                    (directory / (name + suffix)).write_bytes((self.DIRECTORY / (name + suffix)).read_bytes())
+                held.check_signature(UPDATER, public_key, directory / name, directory / (name + '.sig'))
+                held.check_attestation(store_attestation, (directory / name).read_bytes(), platform, '0.6.140', receipt)
+                with self.subTest(platform=platform), self.assertRaisesRegex(ValueError, 'does not name exactly'):
+                    changed = dict(receipt, assets=dict(receipt['assets']))
+                    covered = next(n for n in changed['assets'] if store_attestation.native_name(n, platform))
+                    changed['assets'][covered] = dict(changed['assets'][covered], sha256='0' * 64)
+                    held.check_attestation(store_attestation, (directory / name).read_bytes(), platform, '0.6.140',
+                                           changed)
 
 
 class StageWorkflow(unittest.TestCase):

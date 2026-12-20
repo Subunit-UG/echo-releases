@@ -1,0 +1,1 @@
+{"assets":[{"name":"echo_0.6.140_aarch64.dmg","sha256":"f4157be8547043f319fc82f532ab2e6be392f39350f0051f1420c32ab5830b89","size":26152433},{"name":"echo_aarch64.app.tar.gz","sha256":"b579b5622bf0fed8014afac865b1a0671d24a0f3ccd13cac1491464eb68e26fc","size":25279290}],"notarized":true,"platform":"macos","product":"echo","timestamp":"2026-12-19T11:22:51Z","version":"0.6.140"}
