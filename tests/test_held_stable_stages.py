@@ -550,7 +550,17 @@ class StageWorkflow(unittest.TestCase):
 
     def test_only_the_prerelease_stage_attests(self):
         attest = self.TEXT.split('\n  attest:\n', 1)[1]
-        self.assertIn("    if: inputs.stage == 'prerelease'\n", attest)
+        condition = [line for line in attest.splitlines() if line.startswith('    if: ')]
+        self.assertEqual(condition, ["    if: ${{ !cancelled() && needs.publish.result == 'success' "
+                                     "&& inputs.stage == 'prerelease' }}"])
+
+    def test_attestation_does_not_depend_on_skipped_trust_jobs(self):
+        # Without a status function the implicit success() covers every ancestor, and the Windows trust
+        # job is skipped for 0.x releases, which would skip attestation as well.
+        attest = self.TEXT.split('\n  attest:\n', 1)[1]
+        self.assertIn('    needs: publish\n', attest)
+        self.assertIn('!cancelled()', attest)
+        self.assertIn("needs.publish.result == 'success'", attest)
 
     def test_stable_stage_waits_for_the_release_environment(self):
         job = self.TEXT.split('\n  stable_approval:\n', 1)[1].split('\n  publish:\n', 1)[0]

@@ -303,7 +303,8 @@ jobs:
     needs: publish
     uses: ./.github/workflows/store-attestation.yml
     # Only the prerelease stage attaches attestations; the stable stage accepts exactly those.
-    if: inputs.stage == 'prerelease'
+    # Explicit status check: a skipped Windows trust job (0.x) must not skip attestation.
+    if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.stage == 'prerelease' }}
     permissions:
       contents: write
     with:
