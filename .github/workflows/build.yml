@@ -861,6 +861,10 @@ jobs:
           tagName: ${{ needs.prepare.outputs.tag }}
           releaseDraft: true
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          # Only the publish job writes latest.json, from the uploaded signatures.
+          # Parallel build jobs replacing the same asset made one of them fail
+          # after its packages were already built, signed and uploaded.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}${{ steps.windows-signing.outputs.args && format(' {0}', steps.windows-signing.outputs.args) || '' }}
 
       # The Windows on ARM app must carry ggml's ARM kernels (dot product and

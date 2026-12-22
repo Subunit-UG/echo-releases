@@ -225,6 +225,17 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("reservation_ok=0", WORKFLOW)
         self.assertIn("after bounded retry", WORKFLOW)
 
+    def test_only_the_publish_job_writes_the_updater_manifest(self) -> None:
+        build = WORKFLOW.index("      - uses: ./_release-ci/.github/actions/confidential-tauri\n")
+        step = WORKFLOW[build:WORKFLOW.index("\n      - name: ", build)]
+        self.assertRegex(step, r"(?m)^          includeUpdaterJson: false$")
+        # A draft without an earlier manifest has to stay publishable.
+        publish = workflow_run_block(
+            "      - name: Assemble + validate latest.json; publish Stable or retain Draft RC\n"
+        )
+        self.assertIn('[ "$latest_count" -le 1 ]', publish)
+        self.assertIn('if [ "$latest_count" -eq 1 ]; then', publish)
+
     def test_publish_uses_exact_id_and_separates_stable_from_draft_rc(self) -> None:
         self.assertIn('release_assets_load "$repo" "$id" "$tag" "$prerelease"', WORKFLOW)
         self.assertNotIn('select(.tag_name==\\"$tag\\")][0]', WORKFLOW)
