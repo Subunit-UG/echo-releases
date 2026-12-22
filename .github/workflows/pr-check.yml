@@ -390,6 +390,27 @@ jobs:
           bash "$GITHUB_WORKSPACE/_release-ci/scripts/run-confidential.sh" npm ci
           bash "$GITHUB_WORKSPACE/_release-ci/scripts/run-confidential.sh" npm run build
 
+      # The release job builds inside a loaded MSVC environment, and npm and cargo
+      # lengthen the search path further. A native build step that only works with
+      # a short path ("The input line is too long") has to fail here, not there.
+      - name: MSVC env (same as the release job)
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+
+      - name: Long search path
+        shell: pwsh
+        run: |
+          $length = $env:PATH.Length
+          for ($i = 0; $length -lt 7000; $i++) {
+            $entry = "$env:RUNNER_TEMP\long-search-path\entry-$i\bin"
+            $entry | Out-File -FilePath $env:GITHUB_PATH -Append
+            $length += $entry.Length + 1
+          }
+          "Search path: $length characters"
+          # The check runs through Git's bash, whose own link.exe comes first there.
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\HostX64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw 'MSVC linker not found' }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: cargo check (Default-Features → kein whisper.cpp/cmake nötig)
         working-directory: src/src-tauri
         shell: bash
