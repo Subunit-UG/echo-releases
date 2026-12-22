@@ -4,6 +4,7 @@ name: whisper-adreno-probe
 # whisper-rs-sys crate the app depends on (crates.io, checksum pinned) for
 # Windows on ARM, once per backend: CPU, Vulkan and OpenCL (Adreno kernels).
 # The binaries time the same model and audio on an ARM64 device.
+# The x64 job builds the same probe with the Vulkan backend for Windows x64.
 # Public sources only: no secrets, no private checkout, read-only token.
 
 on:
@@ -316,5 +317,58 @@ jobs:
         with:
           name: whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}${{ matrix.patch && format('-{0}', matrix.patch) || '' }}
           path: dist/whisper-probe-winarm64-${{ matrix.backend }}-${{ matrix.arch }}${{ matrix.patch && format('-{0}', matrix.patch) || '' }}
+          retention-days: 7
+          if-no-files-found: error
+
+  build-x64:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: whisper-rs-sys 0.15.0 sources (crates.io, checksum from the app's Cargo.lock)
+        shell: pwsh
+        run: |
+          $crate = "$env:RUNNER_TEMP\whisper-rs-sys-0.15.0.crate"
+          Invoke-WebRequest -Uri "https://static.crates.io/crates/whisper-rs-sys/whisper-rs-sys-0.15.0.crate" -OutFile $crate
+          $sha = (Get-FileHash -Algorithm SHA256 $crate).Hash.ToLower()
+          if ($sha -ne "6986c0fe081241d391f09b9a071fbcbb59720c3563628c3c829057cf69f2a56f") { throw "crate hash mismatch: $sha" }
+          tar -xzf $crate -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "crate extraction failed" }
+          "WHISPER_SRC=$env:RUNNER_TEMP\whisper-rs-sys-0.15.0\whisper.cpp" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Same SDK as the release build of the app.
+      - name: Vulkan SDK (Windows x64)
+        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1
+        with:
+          vulkan_version: 1.3.296.0
+          install_runtime: true
+          cache: true
+          stripdown: false
+
+      - name: MSVC env
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+
+      - name: Build whisper-probe (Vulkan, x64)
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+          # GGML_NATIVE=OFF: the runner's CPU features must not end up in the binary.
+          cmake -S tools/whisper-probe -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=/EHsc /utf-8" "-DWHISPER_SOURCE_DIR=$env:WHISPER_SRC" -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_OPENMP=OFF
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build --target whisper-probe
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          New-Item -ItemType Directory -Force -Path dist\whisper-probe-winx64-vulkan | Out-Null
+          Copy-Item build\whisper-probe.exe dist\whisper-probe-winx64-vulkan\
+          Get-FileHash -Algorithm SHA256 dist\whisper-probe-winx64-vulkan\whisper-probe.exe | Format-List
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: whisper-probe-winx64-vulkan
+          path: dist/whisper-probe-winx64-vulkan
           retention-days: 7
           if-no-files-found: error
