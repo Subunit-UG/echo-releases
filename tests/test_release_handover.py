@@ -451,6 +451,16 @@ class Sealing(unittest.TestCase):
                 self.assertEqual(result.stderr, "")
                 self.assertFalse((self.root / "opened.zip").exists())
 
+    def test_another_build_sealed_to_the_same_public_key_is_refused(self) -> None:
+        digest = self.seal()
+        self.sealed.unlink()
+        self.plain.write_bytes(b"other build")
+        self.assertNotEqual(self.seal(), digest)
+        result = self.open(digest)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not the one the build job reported", result.stdout)
+        self.assertFalse((self.root / "opened.zip").exists())
+
     def test_public_key_must_be_present_strong_and_public(self) -> None:
         self.assertEqual(self.run_sealer("check-key").returncode, 0)
         weak, _ = self.key_pair(2048)
