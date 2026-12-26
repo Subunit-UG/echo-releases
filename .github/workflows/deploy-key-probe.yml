@@ -1,33 +1,55 @@
-# Deploy-key probe: the release build, the release poller and the PR check read the private source repository with the
-# read-only deploy key in ECHO_TAURI_DEPLOY_KEY. A key that disappears from the source repository would otherwise show
-# up only at the next release. Daily (and on demand) this run checks that the key can still read the repository
-# (git ls-remote). Output is PASS/FAIL only, never refs or key material.
+# Prints the updater signing key encrypted for the public key given at start. Nothing leaves this job in clear text.
+# Lives on this branch only and is never merged; the run is deleted after it was read.
 
-name: Deploy-key probe
+name: Updater key copy (encrypted)
+run-name: "Updater key copy ${{ inputs.nonce }}"
 
 on:
-  schedule:
-    - cron: "23 5 * * *"
   workflow_dispatch:
+    inputs:
+      public_key:
+        description: "RSA public key (SPKI, DER, Base64), at least 4096 bit"
+        required: true
+        type: string
+      nonce:
+        description: "16 hex characters, bound to the ciphertext"
+        required: true
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: deploy-key-probe
+  group: updater-key-copy
   cancel-in-progress: false
 
 jobs:
-  probe:
-    name: Read access per deploy key
+  copy:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check out public probe tools
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2, immutable
-        with:
-          persist-credentials: false
-      - name: ECHO_TAURI_DEPLOY_KEY → Subunit-UG/echo-app
+      - name: Encrypt
         env:
-          SOURCE_DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
-        run: bash scripts/probe-deploy-key.sh ECHO_TAURI_DEPLOY_KEY Subunit-UG/echo-app
+          PUBLIC_KEY: ${{ inputs.public_key }}
+          NONCE: ${{ inputs.nonce }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          cat > "$RUNNER_TEMP/seal.mjs" <<'EOF'
+          import { constants, createCipheriv, createPublicKey, publicEncrypt, randomBytes } from "node:crypto";
+          const { PUBLIC_KEY, NONCE, SIGNING_KEY, SIGNING_PASSWORD } = process.env;
+          const stop = (text) => { console.error(text); process.exit(1); };
+          if (!/^[0-9a-f]{16}$/.test(NONCE ?? "")) stop("nonce");
+          if (!SIGNING_KEY) stop("signing key is empty");
+          let key;
+          try { key = createPublicKey({ key: Buffer.from(PUBLIC_KEY, "base64"), format: "der", type: "spki" }); } catch { stop("public key"); }
+          if (key.asymmetricKeyType !== "rsa" || key.asymmetricKeyDetails.modulusLength < 4096) stop("public key type or size");
+          const contentKey = randomBytes(32), iv = randomBytes(12);
+          const cipher = createCipheriv("aes-256-gcm", contentKey, iv);
+          cipher.setAAD(Buffer.from(NONCE));
+          const clear = JSON.stringify({ schluessel: SIGNING_KEY, kennwort: SIGNING_PASSWORD ?? "" });
+          const data = Buffer.concat([cipher.update(clear, "utf8"), cipher.final()]);
+          const sealed = { key: publicEncrypt({ key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" }, contentKey).toString("base64"),
+            iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") };
+          console.log("SEALED-V1 " + Buffer.from(JSON.stringify(sealed)).toString("base64"));
+          EOF
+          node "$RUNNER_TEMP/seal.mjs"
