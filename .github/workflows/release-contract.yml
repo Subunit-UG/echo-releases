@@ -20,6 +20,12 @@ on:
       - "scripts/release-assets.sh"
       - "scripts/verify-updater-signatures.py"
       - "scripts/upload-release-asset.py"
+      - "scripts/release-handover.py"
+      - "scripts/release-handover.mjs"
+      - "scripts/signed-release.sh"
+      - "scripts/signing/**"
+      - "tests/test_release_handover.py"
+      - "tests/fixtures/signing-handover/**"
       - "scripts/validate-macos-app-archive.py"
       - "scripts/verify-macos-app-icon.py"
       - "scripts/probe-deploy-key.sh"
@@ -58,6 +64,12 @@ on:
       - "scripts/release-assets.sh"
       - "scripts/verify-updater-signatures.py"
       - "scripts/upload-release-asset.py"
+      - "scripts/release-handover.py"
+      - "scripts/release-handover.mjs"
+      - "scripts/signed-release.sh"
+      - "scripts/signing/**"
+      - "tests/test_release_handover.py"
+      - "tests/fixtures/signing-handover/**"
       - "scripts/validate-macos-app-archive.py"
       - "scripts/verify-macos-app-icon.py"
       - "scripts/probe-deploy-key.sh"
@@ -271,6 +283,41 @@ jobs:
           '::endgroup::'
           Get-Content $log -Tail 150
           exit $status
+
+  signing-rehearsal:
+    # Public synthetic data and throwaway keys only; no private checkout, credentials or release.
+    # Bundles and signs on the release runners the way the sign job of build.yml does.
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-24.04, macos-15, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        if: runner.os != 'Linux'
+      - name: Select the pinned Xcode (same pin as build.yml)
+        if: matrix.platform == 'macos-15'
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's|^ *xcode_app=\(/Applications/Xcode_[0-9.]*\.app\)$|\1|p' .github/workflows/build.yml)
+          sudo xcode-select -s "$pin/Contents/Developer"
+      - name: Install the locked Tauri CLI
+        shell: bash
+        run: cd scripts/signing && npm ci --ignore-scripts --no-audit --no-fund
+      - name: Rehearse the way from the build job to the signed files
+        shell: bash
+        run: bash tests/fixtures/signing-handover/rehearse.sh
 
   confidential-hosted:
     # Public synthetic data only; no private checkout, credentials, artifacts or release.

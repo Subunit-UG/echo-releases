@@ -1,0 +1,7 @@
+# Stand-in manifest for the signing job. The bundler reads the package name from
+# it; nothing is compiled there and no source is present.
+[package]
+name = "echo"
+version = "0.0.0"
+edition = "2021"
+publish = false
