@@ -130,6 +130,10 @@ jobs:
           bash scripts/release_policy.sh "$EV" "$REF" "$TAG" "$MODE" | tee -a "$GITHUB_OUTPUT"
           echo "Quelle $SOURCE_REPO@$REF → $MODE $TAG"
 
+      - name: Require the release handover key
+        if: steps.pick.outputs.should_build == 'true'
+        run: node scripts/release-handover.mjs check-key
+
       - id: source
         name: Pin the exact private source commit
         if: steps.pick.outputs.should_build == 'true'
@@ -308,20 +312,20 @@ jobs:
           fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
+  # Compiles the private source. Its install scripts, build scripts and
+  # dependencies run here, so this job holds no signing key, no protected
+  # environment, no OIDC access and only a read token. It hands the unsigned
+  # files to the sign job, encrypted and bound by their SHA-256.
   build:
     needs: [prepare, reserve]
     if: needs.prepare.outputs.should_build == 'true'
-    # The Developer ID certificate and the notarization key are secrets of the
-    # `release-signing` environment, whose deployment rule admits only `main`.
-    # Workflows on other branches never receive them. verify_macos_platform_trust
-    # rejects every macOS build that is not Developer ID signed and notarized.
-    environment: release-signing
     permissions:
-      contents: write
-      id-token: write # Tauri signs during bundling; no OIDC access in publish/verification jobs.
-    env:
-      WINDOWS_SIGNING_BACKEND: ${{ vars.WINDOWS_SIGNING_BACKEND || 'none' }}
-      WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+      contents: read
+    outputs: # each matrix row sets only its own key
+      Linux-X64: ${{ steps.handover.outputs.Linux-X64 }}
+      Windows-X64: ${{ steps.handover.outputs.Windows-X64 }}
+      Windows-ARM64: ${{ steps.handover.outputs.Windows-ARM64 }}
+      macOS-ARM64: ${{ steps.handover.outputs.macOS-ARM64 }}
     strategy:
       fail-fast: false
       matrix:
@@ -337,41 +341,6 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - name: Validate Windows signing backend
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          switch -CaseSensitive ($env:WINDOWS_SIGNING_BACKEND) {
-            'none' { }
-            'artifact-signing' { }
-            'azure-key-vault' { }
-            default { throw 'Unknown WINDOWS_SIGNING_BACKEND' }
-          }
-
-      - name: Validate Windows cloud signing settings
-        if: runner.os == 'Windows' && (vars.WINDOWS_SIGNING_BACKEND == 'artifact-signing' || vars.WINDOWS_SIGNING_BACKEND == 'azure-key-vault')
-        shell: pwsh
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
-          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
-          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
-          AZURE_KEY_VAULT_CERTIFICATE_URL: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE_URL }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          switch -CaseSensitive ($env:WINDOWS_SIGNING_BACKEND) {
-            'artifact-signing' { $settings = @('ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_CERTIFICATE_PROFILE') }
-            'azure-key-vault' { $settings = @('AZURE_KEY_VAULT_CERTIFICATE_URL') }
-            default { throw 'Unknown WINDOWS_SIGNING_BACKEND' }
-          }
-          $settings += @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'WINDOWS_PUBLISHER')
-          foreach ($name in $settings) {
-            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Missing signing setting: $name" }
-          }
-
       # Privaten Quellcode (echo-tauri@ref) auschecken — MANUELLER git clone per
       # read-only Deploy-Key, NICHT actions/checkout mit ssh-key: dessen SSH-Handling
       # bricht auf windows-11-arm (Permission denied publickey). Der manuelle Weg
@@ -429,6 +398,14 @@ jobs:
           ref: 84b9d35b5fc46c1e45415bdb6144030364f7ebc5
           path: _release-tauri
           persist-credentials: false
+
+      # Fails within the first minute when the source sets a bundle option that
+      # the sign job would not carry over. One row is enough for all platforms.
+      - name: Bundle settings of the source match the signing job
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: python3 _release-ci/scripts/release-handover.py check --source . --tag "$TAG"
 
       - name: Install Linux deps
         if: matrix.platform == 'ubuntu-24.04'
@@ -646,6 +623,201 @@ jobs:
       - shell: bash
         run: bash _release-ci/scripts/run-confidential.sh npm ci
 
+      # Both values are compiled into the app. This job reads repository secrets
+      # only; a value moved into the protected environment would vanish silently.
+      - name: Crash reporting reaches the build
+        shell: bash
+        env:
+          ECHO_SENTRY_DSN: ${{ secrets.ECHO_SENTRY_DSN }}
+          VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
+        run: |
+          [ -n "$ECHO_SENTRY_DSN" ] || { echo "::error::ECHO_SENTRY_DSN is not available as a repository secret"; exit 1; }
+          [ -n "$VITE_SENTRY_DSN" ] || echo "::warning::VITE_SENTRY_DSN is not available as a repository secret"
+
+      # Without releaseId and tagName the action only builds: it uploads nothing.
+      # The AppImage needs no platform signature and is bundled here; Windows and
+      # macOS are bundled by the sign job, because the signed app goes into the
+      # installer and the disk image.
+      - uses: ./_release-ci/.github/actions/confidential-tauri
+        env:
+          ECHO_SENTRY_DSN: ${{ secrets.ECHO_SENTRY_DSN }}
+          VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
+        with:
+          args: ${{ matrix.args }} ${{ runner.os == 'Linux' && '--bundles appimage --no-sign' || '--no-bundle' }}
+
+      # The Windows on ARM app must carry ggml's ARM kernels (dot product and
+      # FP16 vector code) and no SVE/SME, which Snapdragon X lacks. Counts only;
+      # a scan that recognises no instructions fails as well.
+      - name: Windows ARM app has ARM kernels and no SVE
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          $exe = 'src-tauri\target\release\echo.exe'
+          if (-not (Test-Path $exe)) { throw "echo.exe missing" }
+          $asm = & llvm-objdump -d --mattr=+v8.2a,+dotprod,+fullfp16,+sve,+sve2,+sme $exe
+          if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
+          $lines = @($asm | Where-Object { $_ -match '^\s*[0-9a-f]+:\s' })
+          $insn = $lines.Count
+          $f32 = @($lines | Select-String -Pattern '\bfml[as](\.4s|\s+v[0-9]+\.4s)').Count
+          $sdot = @($lines | Select-String -Pattern '\b[su]dot\b').Count
+          $fp16 = @($lines | Select-String -Pattern '\bfml[as](\.8h|\s+v[0-9]+\.8h)').Count
+          $sve = @($lines | Select-String -Pattern '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b').Count
+          "instructions: $insn, NEON f32 multiply-add (control): $f32, dot product: $sdot, FP16 vector multiply-add: $fp16, SVE/SME: $sve"
+          if ($insn -lt 100000 -or $f32 -eq 0) { throw "disassembly not recognised" }
+          if ($sdot -eq 0 -or $fp16 -eq 0) { throw "Windows ARM app lacks ggml's ARM kernels" }
+          if ($sve -ne 0) { throw "Windows ARM app contains SVE/SME instructions" }
+
+      # After the build, so that this Python never changes the build environment.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Seal the unsigned files for the signing job
+        id: handover
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          platform=$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          mkdir "$RUNNER_TEMP/handover"
+          python _release-ci/scripts/release-handover.py pack \
+            --source . --platform "$platform" --tag "$TAG" --output "$RUNNER_TEMP/unsigned.zip"
+          digest=$(node _release-ci/scripts/release-handover.mjs seal \
+            "$RUNNER_TEMP/unsigned.zip" "$RUNNER_TEMP/handover/unsigned.sealed") || { echo "$digest"; exit 1; }
+          echo "$RUNNER_OS-$RUNNER_ARCH=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the sealed files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: handover-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/handover/unsigned.sealed
+          if-no-files-found: error
+          overwrite: true # a rerun of this row replaces its own file
+          compression-level: 0
+          retention-days: 3 # encrypted; leaves time for a late approval
+
+  # Signs on fresh runners. No private source, no package of the source and no
+  # file outside the fixed handover list reaches this job; bundle settings,
+  # entitlements and the bundler version come from scripts/signing/ here.
+  #
+  # The Developer ID certificate and the notarization key are secrets of the
+  # `release-signing` environment, whose deployment rule admits only `main`.
+  # Workflows on other branches never receive them. verify_macos_platform_trust
+  # rejects every macOS build that is not Developer ID signed and notarized.
+  # All rows wait for the complete build, so one approval covers the run.
+  sign:
+    needs: [prepare, reserve, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    environment: release-signing
+    permissions:
+      contents: write
+      id-token: write # Tauri signs during bundling; no OIDC access in any other job.
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      # Git Bash on Windows must hand these values to node unchanged (a leading
+      # slash would otherwise be rewritten to a Windows path).
+      MSYS2_ENV_CONV_EXCL: "TAURI_SIGNING_;RELEASE_HANDOVER_"
+      WINDOWS_SIGNING_BACKEND: ${{ vars.WINDOWS_SIGNING_BACKEND || 'none' }}
+      WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-24.04, windows-latest, windows-11-arm, macos-15]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Validate Windows signing backend
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          switch -CaseSensitive ($env:WINDOWS_SIGNING_BACKEND) {
+            'none' { }
+            'artifact-signing' { }
+            'azure-key-vault' { }
+            default { throw 'Unknown WINDOWS_SIGNING_BACKEND' }
+          }
+
+      - name: Validate Windows cloud signing settings
+        if: runner.os == 'Windows' && (vars.WINDOWS_SIGNING_BACKEND == 'artifact-signing' || vars.WINDOWS_SIGNING_BACKEND == 'azure-key-vault')
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_CERTIFICATE_PROFILE: ${{ vars.ARTIFACT_SIGNING_CERTIFICATE_PROFILE }}
+          AZURE_KEY_VAULT_CERTIFICATE_URL: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          switch -CaseSensitive ($env:WINDOWS_SIGNING_BACKEND) {
+            'artifact-signing' { $settings = @('ARTIFACT_SIGNING_ENDPOINT', 'ARTIFACT_SIGNING_ACCOUNT', 'ARTIFACT_SIGNING_CERTIFICATE_PROFILE') }
+            'azure-key-vault' { $settings = @('AZURE_KEY_VAULT_CERTIFICATE_URL') }
+            default { throw 'Unknown WINDOWS_SIGNING_BACKEND' }
+          }
+          $settings += @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_SUBSCRIPTION_ID', 'WINDOWS_PUBLISHER')
+          foreach ($name in $settings) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Missing signing setting: $name" }
+          }
+
+      - name: Checkout trusted public CI controls
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: _release-ci
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      # The bundler asks cargo for the project layout; nothing is compiled.
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        if: runner.os != 'Linux'
+
+      - name: Select the build job's Xcode
+        if: matrix.platform == 'macos-15'
+        run: |
+          set -euo pipefail
+          xcode_app=$(sed -n 's|^ *xcode_app=\(/Applications/Xcode_[0-9.]*\.app\)$|\1|p' _release-ci/.github/workflows/build.yml)
+          [ -d "$xcode_app" ] || { echo "::error::pinned Xcode is missing in the runner image"; exit 1; }
+          sudo xcode-select -s "$xcode_app/Contents/Developer"
+
+      - name: Install the locked Tauri CLI
+        shell: bash
+        run: cd _release-ci/scripts/signing && npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Download the sealed files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: handover-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/handover
+
+      - name: Open the sealed files
+        shell: bash
+        env:
+          RELEASE_HANDOVER_PRIVATE_KEY: ${{ secrets.RELEASE_HANDOVER_PRIVATE_KEY }}
+          HANDOVER_SHA256: ${{ needs.build.outputs[format('{0}-{1}', runner.os, runner.arch)] }}
+        run: |
+          node _release-ci/scripts/release-handover.mjs open \
+            "$RUNNER_TEMP/handover/unsigned.sealed" "$RUNNER_TEMP/unsigned.zip"
+
+      # No secret in this step: the archive content comes from the build job.
+      - name: Rebuild the bundle workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          platform=$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')
+          python _release-ci/scripts/release-handover.py unpack \
+            --input "$RUNNER_TEMP/unsigned.zip" --platform "$platform" --tag "$TAG" --destination .
+
       - name: Azure OIDC login for Windows signing
         if: runner.os == 'Windows' && (vars.WINDOWS_SIGNING_BACKEND == 'artifact-signing' || vars.WINDOWS_SIGNING_BACKEND == 'azure-key-vault')
         uses: azure/login@8216e11d8cd9b42fe925c852af8e76311ff067ac # v2, immutable
@@ -725,7 +897,6 @@ jobs:
             default { throw 'Unsupported cloud signing backend' }
           }
           "WINDOWS_SIGNING_CONFIG=$configPath" >> $env:GITHUB_ENV
-          # Signing runs at the end of the Tauri build, long after azure/login.
           # The OIDC client assertion is short-lived, so acquire the access token
           # for the signing service now; AzureCliCredential later reads it from
           # the CLI token cache.
@@ -831,63 +1002,15 @@ jobs:
             *) echo "::error::Unknown APPLE_NOTARIZE_METHOD"; exit 1 ;;
           esac
 
-      # A held draft names the run that reserved it. A rerun of an older run
-      # must not upload into a draft that a later run has taken over.
-      - name: Confirm this run still owns the reserved draft
+      - name: Bundle and sign
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
-        run: |
-          set -euo pipefail
-          owner=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '(.body // "") | split("\n") | map(rtrimstr("\r") | select(startswith("ECHO_RESERVED_BY_RUN="))) | map(ltrimstr("ECHO_RESERVED_BY_RUN=")) | join(" ")')
-          if [ -n "$owner" ] && [ "$owner" != "$GITHUB_RUN_ID" ]; then
-            echo "::error::draft $RELEASE_ID is reserved by run $owner, not by this run"; exit 1
-          fi
-
-      - uses: ./_release-ci/.github/actions/confidential-tauri
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          ECHO_SENTRY_DSN: ${{ secrets.ECHO_SENTRY_DSN }}
-          VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        with:
-          # Upload ausschließlich in den VOR der Matrix reservierten Draft. Mit
-          # releaseId sucht/erstellt tauri-action keinen Release anhand des Tags.
-          releaseId: ${{ needs.reserve.outputs.release_id }}
-          tagName: ${{ needs.prepare.outputs.tag }}
-          releaseDraft: true
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          # Only the publish job writes latest.json, from the uploaded signatures.
-          # Parallel build jobs replacing the same asset made one of them fail
-          # after its packages were already built, signed and uploaded.
-          includeUpdaterJson: false
-          args: ${{ matrix.args }}${{ steps.windows-signing.outputs.args && format(' {0}', steps.windows-signing.outputs.args) || '' }}
-
-      # The Windows on ARM app must carry ggml's ARM kernels (dot product and
-      # FP16 vector code) and no SVE/SME, which Snapdragon X lacks. Counts only;
-      # a scan that recognises no instructions fails as well.
-      - name: Windows ARM app has ARM kernels and no SVE
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        shell: pwsh
         run: |
-          $exe = 'src-tauri\target\release\echo.exe'
-          if (-not (Test-Path $exe)) { throw "echo.exe missing" }
-          $asm = & llvm-objdump -d --mattr=+v8.2a,+dotprod,+fullfp16,+sve,+sve2,+sme $exe
-          if ($LASTEXITCODE -ne 0) { throw "objdump failed" }
-          $lines = @($asm | Where-Object { $_ -match '^\s*[0-9a-f]+:\s' })
-          $insn = $lines.Count
-          $f32 = @($lines | Select-String -Pattern '\bfml[as](\.4s|\s+v[0-9]+\.4s)').Count
-          $sdot = @($lines | Select-String -Pattern '\b[su]dot\b').Count
-          $fp16 = @($lines | Select-String -Pattern '\bfml[as](\.8h|\s+v[0-9]+\.8h)').Count
-          $sve = @($lines | Select-String -Pattern '\b(rdvl|addvl|addpl|ptrue|whilelo|whilelt|smstart)\b').Count
-          "instructions: $insn, NEON f32 multiply-add (control): $f32, dot product: $sdot, FP16 vector multiply-add: $fp16, SVE/SME: $sve"
-          if ($insn -lt 100000 -or $f32 -eq 0) { throw "disassembly not recognised" }
-          if ($sdot -eq 0 -or $fp16 -eq 0) { throw "Windows ARM app lacks ggml's ARM kernels" }
-          if ($sve -ne 0) { throw "Windows ARM app contains SVE/SME instructions" }
+          bash _release-ci/scripts/run-confidential.sh bash _release-ci/scripts/signed-release.sh bundle \
+            _release-ci/scripts/signing/node_modules/@tauri-apps/cli/tauri.js ${{ steps.windows-signing.outputs.args }}
 
       # Public, fixed-format facts written by scripts/sign-windows.ps1 per signed
       # file; shown even when the confidential build step failed.
@@ -956,16 +1079,11 @@ jobs:
           }
 
       # Tauri notarizes and staples the .app; the DMG that contains it is only
-      # signed. Notarize and staple the DMG here and replace the asset that the
-      # Tauri step uploaded into the reserved draft.
-      - name: Notarize and staple the macOS DMG in the reserved draft
+      # signed. Notarize and staple the DMG here, before anything is uploaded.
+      - name: Notarize and staple the macOS DMG
         if: matrix.platform == 'macos-15' && vars.APPLE_NOTARIZE_METHOD != ''
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           APPLE_NOTARIZE_METHOD: ${{ vars.APPLE_NOTARIZE_METHOD }}
         run: |
           set -euo pipefail
@@ -986,16 +1104,6 @@ jobs:
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
 
-          assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
-          count=$(jq --arg name "$name" '[.[] | select(.name == $name)] | length' <<<"$assets")
-          [ "$count" = 1 ] || { echo "::error::expected exactly one uploaded $name, found $count"; exit 1; }
-          old_id=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .id' <<<"$assets")
-          gh api -X DELETE "repos/$REPO/releases/assets/$old_id" > /dev/null
-          upload=$(python3 _release-ci/scripts/upload-release-asset.py "$REPO" "$RELEASE_ID" "$name" "$dmg")
-          new_id=$(jq -er '.id | select(type == "number" and . > 0)' <<<"$upload") \
-            || { echo "::error::stapled DMG upload returned no valid asset id"; exit 1; }
-          echo "stapled $name uploaded as asset $new_id"
-
       - name: Verify explicitly enabled macOS notarization
         if: matrix.platform == 'macos-15' && vars.APPLE_NOTARIZE_METHOD != ''
         shell: bash
@@ -1010,13 +1118,38 @@ jobs:
           xcrun stapler validate "$app"
           xcrun stapler validate "$dmg"
 
+      # A held draft names the run that reserved it. A rerun of an older run
+      # must not upload into a draft that a later run has taken over.
+      - name: Confirm this run still owns the reserved draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          owner=$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '(.body // "") | split("\n") | map(rtrimstr("\r") | select(startswith("ECHO_RESERVED_BY_RUN="))) | map(ltrimstr("ECHO_RESERVED_BY_RUN=")) | join(" ")')
+          if [ -n "$owner" ] && [ "$owner" != "$GITHUB_RUN_ID" ]; then
+            echo "::error::draft $RELEASE_ID is reserved by run $owner, not by this run"; exit 1
+          fi
+
+      # Only files that passed the checks above reach the draft reserved before
+      # the matrix, addressed by its numeric id.
+      - name: Upload the signed files into the reserved draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
+        run: bash _release-ci/scripts/signed-release.sh upload "$REPO" "$RELEASE_ID" "${TAG#v}"
+
       - name: Remove notarization API key
         if: always() && matrix.platform == 'macos-15' && vars.APPLE_NOTARIZE_METHOD == 'api-key'
         shell: bash
         run: rm -f -- "$RUNNER_TEMP/notarization-key.p8"
 
   verify_updater_trust:
-    needs: [prepare, reserve, build]
+    needs: [prepare, reserve, sign]
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     # GitHub exposes unpublished draft releases only to push-capable tokens.
@@ -1124,7 +1257,7 @@ jobs:
           echo "updater evidence retained: $evidence_dir"
 
   verify_macos_platform_trust:
-    needs: [prepare, reserve, build]
+    needs: [prepare, reserve, sign]
     if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.requires_macos_trust == 'true'
     runs-on: macos-15
     # GitHub exposes unpublished draft releases only to push-capable tokens.
@@ -1169,7 +1302,7 @@ jobs:
           printf 'dmg_sha256=%s\n' "$(shasum -a 256 "$work_dir/$dmg" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
   verify_windows_platform_trust:
-    needs: [prepare, reserve, build]
+    needs: [prepare, reserve, sign]
     if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.requires_platform_trust == 'true'
     runs-on: windows-latest
     # GitHub exposes unpublished draft releases only to push-capable tokens.
@@ -1220,8 +1353,8 @@ jobs:
           "arm64_sha256=$arm64Hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
   platform_trust:
-    needs: [prepare, reserve, build, verify_updater_trust, verify_macos_platform_trust, verify_windows_platform_trust]
-    if: always() && needs.prepare.outputs.should_build == 'true' && needs.build.result == 'success'
+    needs: [prepare, reserve, sign, verify_updater_trust, verify_macos_platform_trust, verify_windows_platform_trust]
+    if: always() && needs.prepare.outputs.should_build == 'true' && needs.sign.result == 'success'
     runs-on: ubuntu-24.04
     outputs:
       updater_evidence: ${{ steps.gate.outputs.updater_evidence }}
@@ -1312,7 +1445,7 @@ jobs:
     # Plattformen, nativer macOS-Verifikation und — für v1+ — nativer
     # Windows-Verifikation. Alle acht
     # Updater-Dateien werden unmittelbar vor Publish über ID und SHA-256 gebunden.
-    needs: [prepare, reserve, build, verify_updater_trust, platform_trust]
+    needs: [prepare, reserve, sign, verify_updater_trust, platform_trust]
     # `always()` is required here: for 0.x the native Windows verifier job is
     # intentionally skipped. GitHub otherwise propagates that transitive
     # skip to this job even though the aggregate platform_trust gate succeeded.
