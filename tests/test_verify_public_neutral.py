@@ -21,6 +21,7 @@ REGELWERK = "Ca" "non Release-Gate"
 WISSEN = "~/sub" "unit/u1" "-brain/workspace/" "starts/x.md"
 GERAET = "tom" "sync" "@MacBook" "-Pro-von-Tom.fritz" ".box"
 MAC_PFAD = "/Use" "rs/tom" "sync/subunit/x/scripts/a.py"
+LINUX_PFAD = "/ho" "me/jemand/projekt/a.py"
 NEUTRAL = "Kanonische Pfade, Canonical URL, TJ als Kürzel, workspace/foo und handoff-frei."
 
 
@@ -110,6 +111,9 @@ class NeutralTest(unittest.TestCase):
         nutzer = {"GIT_AUTHOR_EMAIL": "tom" "sync@localhost", "GIT_COMMITTER_EMAIL": "tom" "sync@localhost"}
         self.assertFund(self.r.pruefen(self.r.commit("x", env=nutzer)), "Adresse")
 
+    def test_benutzername_allein_im_text(self):
+        self.assertFund(self.r.pruefen(self.r.commit("x"), text="Konto tom" "sync angelegt"), "PR_BODY Zeile 1")
+
     def test_mac_pfad_in_neuer_zeile(self):
         self.r.schreiben("c.txt", "pfad: " + MAC_PFAD + "\n")
         self.assertFund(self.r.pruefen(self.r.commit("x")), "c.txt:1")
@@ -118,8 +122,15 @@ class NeutralTest(unittest.TestCase):
         self.r.schreiben("e.txt", "pfad: /Use" "rs/jemand/projekt/a.py\n")
         self.assertFund(self.r.pruefen(self.r.commit("x")), "e.txt:1")
 
-    def test_runner_pfad_ist_erlaubt(self):
-        self.r.schreiben("d.yml", "cache: /Users/runner/work/_temp\n")
+    def test_linux_pfad_in_neuer_zeile(self):
+        for i, zeile in enumerate((LINUX_PFAD, "x: '" + LINUX_PFAD + "'", "file://" + LINUX_PFAD, "host:" + LINUX_PFAD)):
+            with self.subTest(zeile=zeile):
+                self.r.schreiben(f"l{i}.txt", zeile + "\n")
+                self.assertFund(self.r.pruefen(self.r.commit("x")), f"l{i}.txt:1")
+
+    def test_runner_pfad_und_projektordner_sind_erlaubt(self):
+        self.r.schreiben("d.yml", "cache: /Users/runner/work/_temp\nb: /home/runner/work\nHOME=/home/runner\n"
+                                  "c: src/home/index.ts\nd: https://example.org/home/start\n")
         p = self.r.pruefen(self.r.commit("ci: d"))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
@@ -129,6 +140,13 @@ class NeutralTest(unittest.TestCase):
                 name = f"t{i}.txt"
                 self.r.schreiben(name, "a" + trenner + ZITAT + "\n")
                 self.assertFund(self.r.pruefen(self.r.commit("x")), name + ":1")
+
+    def test_trenner_in_commit_nachricht_verstecken_nichts(self):
+        for trenner in ("\x1c", "\x1e", "\x1f", "\x85", "\u2028", "\r"):
+            with self.subTest(trenner=repr(trenner)):
+                head = self.r.commit("ci: x\n\na" + trenner + ZITAT)
+                self.r.git("reset", "-q", "--hard", self.r.base)
+                self.assertFund(self.r.pruefen(head), f"Commit {head[:12]} Nachricht")
 
     def test_binaerdatei_wird_geprueft(self):
         self.r.schreiben("cache.pyc", b"\x00\x01\xe3" + MAC_PFAD.encode() + b"\x00" + GERAET.encode() + b"\x00")

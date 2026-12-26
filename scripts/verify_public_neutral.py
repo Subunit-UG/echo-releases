@@ -2,7 +2,7 @@
 """Öffentliches Repo: PR-Texte, Commits und neue Zeilen bleiben neutral.
 
 Dieses Repo ist öffentlich. Interne Zitate mit Datum, Verweise auf das interne Regelwerk und
-Wissenssystem sowie Gerätenamen und Heimnetz-Adressen gehören nicht hinein.
+Wissenssystem sowie Gerätenamen, Benutzerpfade und Heimnetz-Adressen gehören nicht hinein.
 Geprüft werden PR-Titel und -Text (aus PR_TITLE/PR_BODY), alle Commit-Nachrichten und
 Autor-/Committer-Adressen zwischen Basis und Head sowie jede hinzugefügte Zeile im Diff.
 Gelöschte Zeilen zählen nicht, damit Bereinigungen durchgehen.
@@ -23,7 +23,8 @@ MUSTER = [
     ("internes Zitat", re.compile(r"“\s*\(TJ\b")),
     ("internes Regelwerk", re.compile(r"\bC[a]non\b|\bS[I]CHERHEITSPROGRAMM\b|\bincidents\/20\d\d")),
     ("internes Wissenssystem", re.compile(r"\bu1[-]brain\b|~\/subunit\/|\bworkspace\/(?:docs|starts|handoffs|scripts|memory|config)\/|\bhandoffs\/")),
-    ("Gerätename oder Heimnetz", re.compile(r"fritz\.box|MacBook[-]Pro|\btom[s]ync\b|\/User[s]\/(?!runner\/)[\w.-]+")),
+    ("Gerätename oder Heimnetz", re.compile(r"fritz\.box|MacBook[-]Pro|\btom[s]ync\b")),
+    ("Benutzerpfad", re.compile(r"\/User[s]\/(?!runner\/)[\w.-]+|(?<![\w.-])\/hom[e]\/(?!runner\b)[\w.-]+")),
 ]
 
 
@@ -48,8 +49,10 @@ def pruefen(base, head):
         for nr, art, treffer in funde(os.environ.get(quelle, "")):
             meldungen.append(f"{quelle} Zeile {nr}: {art} ({treffer})")
 
-    log = git("log", "--format=%x1e%H%x1f%ae%x1f%ce%x1f%B", f"{base}..{head}")
-    for eintrag in filter(None, log.split("\x1e")):
+    # -z trennt Commits mit NUL. Ein anderes Zeichen könnte in der Nachricht stehen, und der Text
+    # dahinter bliebe ungeprüft.
+    log = git("log", "-z", "--format=%H%x1f%ae%x1f%ce%x1f%B", f"{base}..{head}")
+    for eintrag in filter(None, log.split("\0")):
         sha, autor, committer, nachricht = (eintrag.split("\x1f", 3) + ["", "", ""])[:4]
         for nr, art, treffer in funde(f"{autor}\n{committer}"):
             meldungen.append(f"Commit {sha[:12]} Adresse: {art} ({treffer})")
