@@ -1,3 +1,4 @@
 __pycache__/
 *.py[cod]
 .u1/
+scripts/signing/node_modules/

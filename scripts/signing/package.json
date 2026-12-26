@@ -1,0 +1,7 @@
+{
+  "name": "echo-release-signing",
+  "private": true,
+  "dependencies": {
+    "@tauri-apps/cli": "2.11.2"
+  }
+}
