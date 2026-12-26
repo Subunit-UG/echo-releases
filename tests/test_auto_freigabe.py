@@ -212,6 +212,37 @@ class PflichtCheckUndRechte(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(aus, {})
 
+    def test_verwaiste_eintraege_werden_als_nicht_freigegeben_abgeschlossen(self):
+        skript = schritt(self.t, 'id: verwaist')
+        job = self.jobs['freigeben']
+        self.assertLess(job.index('id: check\n'), job.index('id: verwaist\n'))
+        self.assertLess(job.index('id: verwaist\n'), job.index('id: warten\n'))
+        liste = (f'GET repos/{REPO}/commits/{SHA}/check-runs?check_name=Automatische%20Freigabe'
+                 '&status=in_progress&filter=all&per_page=100')
+
+        def lauf(eintraege, **antworten):
+            rows = [{'id': nr, 'app': {'slug': app}} for nr, app in eintraege]
+            return ausfuehren(skript, {liste: [ok({'check_runs': rows})], **antworten}, CHECK_ID='555', SHA=SHA)
+
+        # nur ältere Einträge derselben App; der eigene und ein neuerer bleiben offen
+        r, aufrufe, _ = lauf([(555, 'github-actions'), (554, 'github-actions'), (77, 'github-actions'), (78, 'andere-app'),
+                              (556, 'github-actions')],
+                             **{f'PATCH repos/{REPO}/check-runs/{nr}': [ok({})] for nr in (554, 77)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        geaendert = [a for a in aufrufe if a['aufruf'].startswith('PATCH')]
+        self.assertEqual([a['aufruf'] for a in geaendert], [f'PATCH repos/{REPO}/check-runs/{nr}' for nr in (554, 77)])
+        for a in geaendert:
+            self.assertIn('status=completed', a['felder'])
+            self.assertIn('conclusion=failure', a['felder'])
+        # nichts verwaist: kein Schreibzugriff
+        r, aufrufe, _ = lauf([(555, 'github-actions')])
+        self.assertEqual((r.returncode, len(aufrufe)), (0, 1), r.stderr)
+        # API-Fehler beim Lesen oder Abschließen: Schritt rot, keine Freigabe
+        r, _, _ = ausfuehren(skript, {liste: [FEHLER]}, CHECK_ID='555', SHA=SHA)
+        self.assertNotEqual(r.returncode, 0)
+        r, _, _ = lauf([(77, 'github-actions')], **{f'PATCH repos/{REPO}/check-runs/77': [FEHLER]})
+        self.assertNotEqual(r.returncode, 0)
+
     def test_check_run_wird_auf_jedem_weg_abgeschlossen(self):
         job = self.jobs['freigeben']
         schritte = re.findall(r'^      - name: ', job, re.M)
@@ -246,9 +277,10 @@ class PflichtCheckUndRechte(unittest.TestCase):
         # neutral und skipped zählen im Branch-Schutz als bestanden: der Check endet nur success oder failure
         code = code_zeilen(self.t)
         self.assertEqual([z.strip() for z in code if re.search(r'conclusion\s*[=:]', z)],
-                         ['gh api -X PATCH "repos/$REPO/check-runs/$CHECK_ID" -f status=completed -f conclusion="$fazit" \\'])
+                         ['gh api -X PATCH "repos/$REPO/check-runs/$alt" -f status=completed -f conclusion=failure \\',
+                          'gh api -X PATCH "repos/$REPO/check-runs/$CHECK_ID" -f status=completed -f conclusion="$fazit" \\'])
         self.assertEqual(sorted({w for z in code for w in re.findall(r'\bfazit=(\w+)', z)}), ['failure', 'success'])
-        for marker in ('id: check', 'id: abschluss'):
+        for marker in ('id: check', 'id: verwaist', 'id: abschluss'):
             for wort in ('neutral', 'skipped', 'timed_out', 'action_required', 'stale'):
                 self.assertNotIn(wort, '\n'.join(code_zeilen(schritt(self.t, marker))), f'{marker}: {wort}')
         # success: einmal, im Abschluss-Schritt, nur für das Ergebnis des Freigabe-Schritts nach der Freigabe

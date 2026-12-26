@@ -152,6 +152,24 @@ jobs:
             -f "output[title]=Freigabe wird geprüft" -f "output[summary]=Bewertung von PR #$PR am Head $SHA läuft." -q .id)
           if ! [[ "$id" =~ ^[0-9]+$ ]]; then echo "::error::Check-Run nicht angelegt"; exit 1; fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Hängengebliebene Einträge abgebrochener Läufe abschließen
+        id: verwaist
+        env:
+          CHECK_ID: ${{ steps.check.outputs.id }}
+        run: |
+          set -euo pipefail
+          # Wird ein Lauf genau zwischen Anlegen und Merken der Nummer abgebrochen, schließt niemand mehr seinen
+          # Check-Run: Er bliebe "in_progress" und sperrte den PR dauerhaft. Je PR läuft nur eine Bewertung
+          # (concurrency), ein älterer offener Eintrag am selben Head ist darum immer verwaist.
+          alte=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=Automatische%20Freigabe&status=in_progress&filter=all&per_page=100" --paginate \
+            -q ".check_runs[] | select(.app.slug == \"github-actions\" and .id < $CHECK_ID) | .id")
+          while read -r alt <&3; do
+            [ -n "$alt" ] || continue
+            gh api -X PATCH "repos/$REPO/check-runs/$alt" -f status=completed -f conclusion=failure \
+              -f "output[title]=Abgebrochen: keine Freigabe für diesen Commit" \
+              -f "output[summary]=Der Lauf wurde abgebrochen, bevor er sein Ergebnis eintragen konnte." >/dev/null
+            echo "Verwaister Check-Run $alt abgeschlossen"
+          done 3<<<"$alte"
       - name: Auf volle Testsuite und alle übrigen Checks am exakten Head warten
         id: warten
         timeout-minutes: 72
