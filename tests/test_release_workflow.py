@@ -63,11 +63,11 @@ def azure_signing_scope_errors(workflow: str) -> list[str]:
             if token_write.search(text):
                 errors.append(f"{name}: id-token permission must be at job level")
         outside_steps = re.sub(r"(?ms)^      - .*?(?=^      - |\Z)", "", block)
-        if name == "build":
+        if name == "sign":
             # GitHub has no step-level permissions. This matrix job signs Windows
             # during Tauri bundling; other matrix rows never run Azure actions.
             if not any("uses: azure/login@" in step.group(0) for step in steps):
-                errors.append("build: OIDC requires a Windows signing login step")
+                errors.append("sign: OIDC requires a Windows signing login step")
             permissions = re.search(r"(?m)^    permissions:\n(?:^      [^\n]*\n)*", outside_steps)
             if permissions is not None:
                 restricted = re.sub(r"(?m)^      id-token: write[^\n]*\n", "", permissions.group(0))
@@ -106,13 +106,13 @@ class ReleaseWorkflowContract(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            "needs: [prepare, reserve, build, verify_updater_trust, verify_macos_platform_trust, "
+            "needs: [prepare, reserve, sign, verify_updater_trust, verify_macos_platform_trust, "
             "verify_windows_platform_trust]",
             workflow,
         )
         self.assertIn(
             "if: always() && needs.prepare.outputs.should_build == 'true' && "
-            "needs.build.result == 'success'",
+            "needs.sign.result == 'success'",
             workflow,
         )
         self.assertEqual(
@@ -136,7 +136,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn('[ "$MAC_RESULT" = success ]', workflow)
         self.assertIn('[ "$WINDOWS_RESULT" = success ]', workflow)
         self.assertIn('[ "$UPDATER_RESULT" = success ]', workflow)
-        self.assertIn("needs: [prepare, reserve, build, verify_updater_trust, platform_trust]", workflow)
+        self.assertIn("needs: [prepare, reserve, sign, verify_updater_trust, platform_trust]", workflow)
         self.assertIn(
             "if: always() && needs.prepare.outputs.should_build == 'true' && "
             "needs.verify_updater_trust.result == 'success' && needs.platform_trust.result == 'success'",
@@ -159,12 +159,13 @@ class ReleaseWorkflowContract(unittest.TestCase):
 
     def test_matrix_uploads_only_to_reserved_release_id(self) -> None:
         self.assertIn("reserve:\n    needs: prepare", WORKFLOW)
-        self.assertIn("releaseId: ${{ needs.reserve.outputs.release_id }}", WORKFLOW)
-        self.assertNotIn('releaseName: "Echo ${{ needs.prepare.outputs.tag }}"', WORKFLOW)
-        self.assertRegex(
-            WORKFLOW,
-            r"build:\n\s+needs: \[prepare, reserve\]",
-        )
+        # The build action gets no upload address; only the sign job uploads, by numeric id.
+        self.assertNotRegex(WORKFLOW, r"(?m)^\s+(?:releaseId|tagName|releaseName):")
+        self.assertIn("RELEASE_ID: ${{ needs.reserve.outputs.release_id }}\n"
+                      '        run: bash _release-ci/scripts/signed-release.sh upload "$REPO" "$RELEASE_ID" "${TAG#v}"\n',
+                      workflow_job_block("sign"))
+        self.assertRegex(WORKFLOW, r"\n  build:\n    needs: \[prepare, reserve\]\n")
+        self.assertRegex(WORKFLOW, r"\n  sign:\n    needs: \[prepare, reserve, build\]\n")
         self.assertIn("source_commit: ${{ steps.source.outputs.commit }}", WORKFLOW)
         self.assertIn('[ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ]', WORKFLOW)
         self.assertIn('[ "$(git -C _source rev-parse HEAD)" = "$SOURCE_COMMIT" ]', WORKFLOW)
@@ -173,9 +174,9 @@ class ReleaseWorkflowContract(unittest.TestCase):
         jobs = re.split(r"\n  (?=[a-z_]+:\n)", WORKFLOW.split("\njobs:\n", 1)[1])
         apple = ("APPLE_CERTIFICATE", "APPLE_API_PRIVATE_KEY", "APPLE_PASSWORD")
         users = [job.split(":", 1)[0].strip() for job in jobs if any(f"secrets.{name}" in job for name in apple)]
-        self.assertEqual(users, ["build"])
-        build = next(job for job in jobs if job.lstrip().startswith("build:"))
-        self.assertRegex(build, r"\n    environment: release-signing\n")
+        self.assertEqual(users, ["sign"])
+        sign = next(job for job in jobs if job.lstrip().startswith("sign:"))
+        self.assertRegex(sign, r"\n    environment: release-signing\n")
         self.assertIn("`release-signing`", SIGNING_DOC)
 
     def test_public_build_never_caches_private_compiler_outputs(self) -> None:
@@ -226,9 +227,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("after bounded retry", WORKFLOW)
 
     def test_only_the_publish_job_writes_the_updater_manifest(self) -> None:
-        build = WORKFLOW.index("      - uses: ./_release-ci/.github/actions/confidential-tauri\n")
-        step = WORKFLOW[build:WORKFLOW.index("\n      - name: ", build)]
-        self.assertRegex(step, r"(?m)^          includeUpdaterJson: false$")
+        self.assertNotIn("latest.json", workflow_job_block("build") + workflow_job_block("sign"))
+        self.assertNotIn("latest.json", (ROOT / "scripts" / "signed-release.sh").read_text(encoding="utf-8"))
         # A draft without an earlier manifest has to stay publishable.
         publish = workflow_run_block(
             "      - name: Assemble + validate latest.json; publish Stable or retain Draft RC\n"
@@ -243,7 +243,9 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn('if [ "$mode" = "draft_rc" ]; then', WORKFLOW)
         self.assertIn("retained as private draft", WORKFLOW)
         self.assertIn("RC release $id escaped its draft/prerelease boundary", WORKFLOW)
-        self.assertIn("prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}", WORKFLOW)
+        reserve = workflow_job_block("reserve")
+        self.assertIn("PRERELEASE: ${{ needs.prepare.outputs.prerelease }}", reserve)
+        self.assertEqual(reserve.count('-F draft=true -F prerelease="$PRERELEASE"'), 3)
 
     def test_final_manifest_id_must_match_numeric_upload_response(self) -> None:
         publish_script = workflow_run_block(
@@ -432,8 +434,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
     def test_contract_rejects_each_publish_bypass_mutation(self) -> None:
         mutations = {
             "publish drops aggregate gate": WORKFLOW.replace(
-                "needs: [prepare, reserve, build, verify_updater_trust, platform_trust]",
-                "needs: [prepare, reserve, build]",
+                "needs: [prepare, reserve, sign, verify_updater_trust, platform_trust]",
+                "needs: [prepare, reserve, sign]",
                 1,
             ),
             "publish ignores gate result": WORKFLOW.replace(
@@ -442,8 +444,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
                 1,
             ),
             "publish drops direct updater dependency": WORKFLOW.replace(
-                "needs: [prepare, reserve, build, verify_updater_trust, platform_trust]",
-                "needs: [prepare, reserve, build, platform_trust]",
+                "needs: [prepare, reserve, sign, verify_updater_trust, platform_trust]",
+                "needs: [prepare, reserve, sign, platform_trust]",
                 1,
             ),
             "aggregate gate cannot inspect skipped verifiers": WORKFLOW.replace(
@@ -482,8 +484,10 @@ class ReleaseWorkflowContract(unittest.TestCase):
             ),
         }
         for label, mutated in mutations.items():
-            with self.subTest(label=label), self.assertRaises(AssertionError):
-                self.assert_v1_trust_chain(mutated)
+            with self.subTest(label=label):
+                self.assertNotEqual(mutated, WORKFLOW)
+                with self.assertRaises(AssertionError):
+                    self.assert_v1_trust_chain(mutated)
 
     def test_platform_jobs_use_canonical_draft_and_exact_asset_names(self) -> None:
         for job in ("verify_updater_trust:", "verify_macos_platform_trust:", "verify_windows_platform_trust:"):
@@ -537,7 +541,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
                     self.assertNotIn(forbidden_write, block)
 
     def test_updater_gate_binds_four_artifacts_and_four_signatures_for_all_versions(self) -> None:
-        self.assertIn("verify_updater_trust:\n    needs: [prepare, reserve, build]", WORKFLOW)
+        self.assertIn("verify_updater_trust:\n    needs: [prepare, reserve, sign]", WORKFLOW)
         self.assertIn("if: needs.prepare.outputs.should_build == 'true'", WORKFLOW)
         self.assertNotIn("requires_platform_trust == 'true'\n    runs-on: ubuntu-24.04", WORKFLOW)
         self.assertIn('names=("$mac" "$linux" "$win64" "$winarm")', WORKFLOW)
@@ -560,7 +564,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
     def test_windows_signing_token_is_acquired_right_after_azure_login(self) -> None:
         login = WORKFLOW.index("      - name: Azure OIDC login for Windows signing\n")
         prepare = WORKFLOW.index("      - name: Prepare Windows cloud signing\n")
-        tauri = WORKFLOW.index("      - uses: ./_release-ci/.github/actions/confidential-tauri\n")
+        tauri = WORKFLOW.index("      - name: Bundle and sign\n")
         self.assertLess(login, prepare)
         block = WORKFLOW[prepare:tauri]
         self.assertIn("'artifact-signing' { 'https://codesigning.azure.net/.default' }", block)
@@ -680,12 +684,13 @@ class ReleaseWorkflowContract(unittest.TestCase):
                     self.assertNotIn("-X POST", calls)
                     self.assertNotIn("release_id=", output)
 
-    def test_build_refuses_to_upload_into_a_draft_another_run_owns(self) -> None:
+    def test_sign_job_refuses_to_upload_into_a_draft_another_run_owns(self) -> None:
         script = workflow_run_block("      - name: Confirm this run still owns the reserved draft\n")
-        self.assertLess(
-            WORKFLOW.index("      - name: Confirm this run still owns the reserved draft\n"),
-            WORKFLOW.index("      - uses: ./_release-ci/.github/actions/confidential-tauri\n"),
-        )
+        # The check is the last step before the upload.
+        confirm = WORKFLOW.index("      - name: Confirm this run still owns the reserved draft\n")
+        following = WORKFLOW.index("\n      - name: ", confirm + 1) + 1
+        self.assertTrue(WORKFLOW.startswith(
+            "      - name: Upload the signed files into the reserved draft\n", following))
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             env = self._fake_release_api(root)
@@ -711,20 +716,18 @@ class ReleaseWorkflowContract(unittest.TestCase):
                                      env={**env, "RELEASE_ID": "7", "GITHUB_RUN_ID": "200"})
             self.assertNotEqual(missing.returncode, 0)
 
-    def test_dmg_notarization_step_runtime_replaces_exactly_one_asset(self) -> None:
-        script = workflow_run_block("      - name: Notarize and staple the macOS DMG in the reserved draft\n")
+    def test_dmg_is_notarized_and_stapled_before_anything_is_uploaded(self) -> None:
+        script = workflow_run_block("      - name: Notarize and staple the macOS DMG\n")
         self.assertNotIn("--password", script)
+        self.assertNotRegex(script, r"\bgh\b|upload")
+        sign = workflow_job_block("sign")
+        self.assertLess(sign.index("- name: Notarize and staple the macOS DMG\n"),
+                        sign.index("- name: Upload the signed files into the reserved draft\n"))
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             bundle = root / "src-tauri/target/aarch64-apple-darwin/release/bundle/dmg"
             bundle.mkdir(parents=True)
             (bundle / "echo_0.6.96_aarch64.dmg").write_bytes(b"dmg")
-            (root / "_release-ci/scripts").mkdir(parents=True)
-            (root / "_release-ci/scripts/upload-release-asset.py").write_text(
-                "import json, os, sys\n"
-                "open(os.environ['CALLS'], 'a').write('upload ' + sys.argv[3] + '\\n')\n"
-                "print(json.dumps({'id': 99}))\n"
-            )
             stubs = root / "bin"
             stubs.mkdir()
             (stubs / "xcrun").write_text(
@@ -732,16 +735,9 @@ class ReleaseWorkflowContract(unittest.TestCase):
                 "if [ \"$1\" = notarytool ]; then echo \"{\\\"status\\\": \\\"$NOTARY_STATUS\\\"}\"; fi\n"
                 "if [ \"$1\" = stapler ] && [ -n \"${STAPLE_FAIL:-}\" ]; then exit 65; fi\n"
             )
-            (stubs / "gh").write_text(
-                "#!/bin/bash\necho \"gh $*\" >> \"$CALLS\"\n"
-                "case \"$*\" in *DELETE*) exit 0 ;; esac\n"
-                "printf '%s' \"$ASSETS\"\n"
-            )
-            for stub in ("xcrun", "gh"):
-                (stubs / stub).chmod(0o755)
+            (stubs / "xcrun").chmod(0o755)
             key = root / "key.p8"
             key.write_text("k")
-            one = json.dumps([{"name": "echo_0.6.96_aarch64.dmg", "id": 7}, {"name": "latest.json", "id": 8}])
             base = {
                 **os.environ,
                 "PATH": f"{stubs}:{os.environ['PATH']}",
@@ -751,12 +747,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
                 "APPLE_API_KEY_PATH": str(key),
                 "APPLE_API_KEY": "K",
                 "APPLE_API_ISSUER": "I",
-                "REPO": "o/r",
-                "RELEASE_ID": "1",
                 "TAG": "v0.6.96",
-                "GH_TOKEN": "t",
                 "NOTARY_STATUS": "Accepted",
-                "ASSETS": one,
             }
 
             def run(**overrides):
@@ -768,25 +760,18 @@ class ReleaseWorkflowContract(unittest.TestCase):
 
             ok = run()
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            calls = (root / "calls").read_text()
-            self.assertIn("xcrun stapler staple", calls)
-            self.assertIn("releases/assets/7", calls)
-            self.assertIn("upload echo_0.6.96_aarch64.dmg", calls)
-            self.assertLess(calls.index("stapler validate"), calls.index("releases/assets/7"))
+            self.assertEqual((root / "calls").read_text().split("\n")[:3],
+                             ["xcrun notarytool submit", "xcrun stapler staple", "xcrun stapler validate"])
             for overrides in (
                 {"NOTARY_STATUS": "Invalid"},
                 {"NOTARY_STATUS": ""},
                 {"STAPLE_FAIL": "1"},
                 {"APPLE_NOTARIZE_METHOD": "apple-id"},
                 {"APPLE_API_KEY_PATH": str(root / "missing.p8")},
-                {"ASSETS": "[]"},
                 {"TAG": "v0.6.97"},
-                {"ASSETS": json.dumps([{"name": "echo_0.6.96_aarch64.dmg", "id": 7}] * 2)},
             ):
                 with self.subTest(overrides=overrides):
-                    rejected = run(**overrides)
-                    self.assertNotEqual(rejected.returncode, 0)
-                    self.assertNotIn("DELETE", (root / "calls").read_text())
+                    self.assertNotEqual(run(**overrides).returncode, 0)
 
     def test_macos_verifier_requires_notarized_developer_id_source_and_apple_anchor(self) -> None:
         verifier = MACOS_VERIFIER.read_text(encoding="utf-8")
@@ -803,7 +788,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
             "requires_macos_trust: ${{ steps.policy.outputs.requires_macos_trust }}", WORKFLOW
         )
         self.assertIn(
-            "verify_macos_platform_trust:\n    needs: [prepare, reserve, build]\n"
+            "verify_macos_platform_trust:\n    needs: [prepare, reserve, sign]\n"
             "    if: needs.prepare.outputs.should_build == 'true' && "
             "needs.prepare.outputs.requires_macos_trust == 'true'",
             WORKFLOW,
@@ -851,12 +836,12 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertEqual(azure_signing_scope_errors(WORKFLOW), [])
 
     def test_azure_scope_rejects_missing_conditions_and_oidc_permission_leaks(self) -> None:
-        build = workflow_job_block("build")
+        sign = workflow_job_block("sign")
         cloud_condition = (
             "        if: runner.os == 'Windows' && (vars.WINDOWS_SIGNING_BACKEND == 'artifact-signing' "
             "|| vars.WINDOWS_SIGNING_BACKEND == 'azure-key-vault')\n"
         )
-        for step in re.finditer(r"(?ms)^      - .*?(?=^      - |\Z)", build):
+        for step in re.finditer(r"(?ms)^      - .*?(?=^      - |\Z)", sign):
             text = step.group(0)
             if "azure" not in text.replace("azure-key-vault", "").lower():
                 continue
@@ -867,6 +852,8 @@ class ReleaseWorkflowContract(unittest.TestCase):
         mutants = {
             "workflow permission": WORKFLOW.replace("permissions:\n", "permissions:\n  id-token: write\n", 1),
             "other job permission": WORKFLOW.replace("  prepare:\n", "  prepare:\n    permissions:\n      id-token: write\n", 1),
+            "build job permission": WORKFLOW.replace(
+                "    permissions:\n      contents: read\n    outputs:", "    permissions:\n      contents: read\n      id-token: write\n    outputs:", 1),
             "workflow Azure variable": WORKFLOW.replace("\njobs:\n", "\nenv:\n  AZURE_CLIENT_ID: synthetic\n\njobs:\n", 1),
         }
         for label, mutant in mutants.items():
@@ -2001,7 +1988,7 @@ class MacOSAppIconContract(unittest.TestCase):
         self.assertIn("        if: matrix.platform == 'macos-15'\n", text)
         self.assertNotIn("vars.", text)
         self.assertIn("python3 _release-ci/scripts/verify-macos-app-icon.py src-tauri/tauri.conf.json \"$app\"", text)
-        self.assertLess(WORKFLOW.index("uses: ./_release-ci/.github/actions/confidential-tauri"), step.start())
+        self.assertLess(WORKFLOW.index("      - name: Bundle and sign\n"), step.start())
         self.assertIn('"scripts/verify-macos-app-icon.py"', CONTRACT_WORKFLOW)
         probe = re.search(
             r"(?ms)^      - name: Pinned Xcode verifies a macOS 26 system icon \(same pin as build\.yml\)\n.*?(?=^      - |\Z)",
@@ -2297,6 +2284,8 @@ def local_engine_acceleration_errors(
     accelerated = LOCAL_ENGINE_ACCELERATED if accelerated is None else accelerated
     exceptions = LOCAL_ENGINE_CPU_EXCEPTIONS if exceptions is None else exceptions
     today = datetime.date.today() if today is None else today
+    # The engine is compiled in the build job; the sign job only lists the same runners.
+    workflow = job_block(workflow, "build")
     rows = release_matrix_rows(workflow)
     errors: list[str] = []
     if not rows:

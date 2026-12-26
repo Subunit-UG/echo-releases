@@ -60,11 +60,11 @@ stable mode refuse to publish it. A failed held build stays held for review.
 The marker is followed by `ECHO_RESERVED_BY_RUN=<run id>`. If that run finished
 without uploading anything (for example, it was cancelled before the signing
 environment was approved), a new `draft_stable` run for the same label takes
-over the empty draft and records itself as owner. Build jobs upload only into a
+over the empty draft and records itself as owner. Sign jobs upload only into a
 draft that their own run owns.
 The private tag poller does not discover tags created in this public repository.
 
-After all build jobs succeed, record the numeric draft ID, exact source SHA and
+After all build and sign jobs succeed, record the numeric draft ID, exact source SHA and
 independently read back the SHA-256 of `held-stable-receipt.json`. This receipt
 pins the build run/attempt, workflow revision, complete asset IDs/sizes/hashes,
 source and updater public key. Native device acceptance must use those exact
@@ -127,6 +127,14 @@ stops the run without changes. It then sets only `make_latest` on the target and
 reads Latest back. Nothing is built, deleted, uploaded or otherwise edited. The
 update feed (`releases/latest/download/latest.json`) then serves the target's
 manifest; the next Stable publication becomes Latest again as usual.
+
+### Building and signing are separate jobs
+
+The `build` job of `build.yml` compiles the private source without signing keys,
+OIDC or write access. The `sign` job starts on fresh runners after all four
+platforms are built and the `release-signing` environment is approved. It never
+sees the source and bundles only a fixed list of handed-over files. Setup, key
+rotation and limits: [`docs/SIGNING.md`](docs/SIGNING.md).
 
 ### Source commits must be on `main`
 

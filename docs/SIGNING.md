@@ -4,6 +4,49 @@ Diese Datei beschreibt ausschließlich die Signierung in `.github/workflows/buil
 Alle Einstellungen unten sind Namen; Konto-Endpunkte, Zertifikat-Subjects und
 Schlüsselwerte gehören ausschließlich in die Repository-Einstellungen.
 
+## Bauen und Signieren sind getrennt
+
+| Job | Führt aus | Zugriff |
+| --- | --- | --- |
+| `build` | privaten Quellcode samt Paket- und Bauskripten | Leserechte, Deploy-Key der Quelle, Sentry-Adressen. Keine Umgebung, kein OIDC, keine Signierschlüssel, kein Upload in ein Release. |
+| `sign` | nur Skripte dieses Repositorys und die Tauri-CLI aus `scripts/signing/package-lock.json` | Umgebung `release-signing`, Signierschlüssel, OIDC, Upload in den reservierten Entwurf. Kein Quellcode. |
+
+`sign` startet auf frischen Runnern, sobald alle vier Plattformen gebaut sind.
+Die Freigabe der Umgebung wird also erst nach dem Bau angefragt, einmal für alle
+vier Zeilen. Wird nur eine Zeile von `sign` wiederholt, fragt GitHub erneut.
+
+Zwischen den Jobs reist nur eine feste Dateiliste (`FILES` in
+`scripts/release-handover.py`): das fertige AppImage, die Windows- bzw.
+macOS-Programmdatei und für macOS zusätzlich Icons und `Info.plist`. Alles
+andere, was der Bündler liest, kommt aus `scripts/signing/`. Setzt die Quelle
+eine Bündeloption, die dort fehlt, bricht `build` in der Linux-Zeile vor dem
+Kompilieren ab und nennt den Namen der Option. Dann `scripts/signing/` in einem
+eigenen Pull Request nachziehen. Dasselbe gilt für eine neue Version von
+`@tauri-apps/cli`.
+
+Artefakte dieses öffentlichen Repositorys sind für andere lesbar. `build`
+verschlüsselt die Übergabe deshalb mit `scripts/signing/handover-public-key.b64`;
+`sign` öffnet genau die Datei, deren SHA-256 `build` gemeldet hat.
+
+Die Trennung schützt die Schlüssel. Sie prüft nicht, was die gebaute
+Programmdatei tut: Dafür bleiben die Regeln für die Quelle zuständig.
+
+### Übergabeschlüssel anlegen oder wechseln
+
+Ohne Schlüssel stoppt jeder Release im Job `prepare`, bevor ein Entwurf entsteht.
+
+```bash
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out handover.pem
+openssl pkey -in handover.pem -pubout | base64 | tr -d '\n' > scripts/signing/handover-public-key.b64
+gh secret set RELEASE_HANDOVER_PRIVATE_KEY --env release-signing < handover.pem
+rm handover.pem
+node scripts/release-handover.mjs check-key
+```
+
+Danach die `.b64`-Datei committen. Beim Wechsel darf kein Release-Lauf offen sein:
+`sign` kann eine Übergabe an den alten Schlüssel nicht mehr öffnen.
+
 ## Windows
 
 Ohne Auswahlvariable bleibt Echo unsigniert. Die vorhandenen nativen Trust-Gates ab v1 bleiben unverändert und verhindern weiterhin einen unsignierten v1-Release.
@@ -43,7 +86,7 @@ Azure-CLI-Zugang und Workload Federation; `pin: ""` wählt die von
 `azure/login` per OIDC erzeugte CLI-Sitzung. Es braucht kein Client-Secret.
 Signaturdigest: SHA-256; RFC-3161-Dienst:
 `http://timestamp.acs.microsoft.com`. Der private Schlüssel bleibt im HSM.
-OIDC-Rechte stehen im Build-/Signierjob, weil Tauri beim Bundling signiert.
+OIDC-Rechte stehen im Job `sign`, weil Tauri beim Bundling signiert.
 Die Matrix teilt diese Jobrechte; der Azure-Login läuft ausschließlich in den
 Windows-Zeilen mit ausdrücklich ausgewähltem Cloud-Backend.
 
@@ -87,8 +130,8 @@ Bei ausdrücklich gewählter Notarisierung ist eine
 
 Ablage: Die Apple-Secrets und die Auswahlvariable gehören in die Umgebung
 `release-signing` (Repository › Settings › Environments), deren
-Deployment-Regel nur den Zweig `main` zulässt. Der `build`-Job referenziert diese
-Umgebung; Workflows auf anderen Zweigen bekommen die Developer-ID-Identität
+Deployment-Regel nur den Zweig `main` zulässt. In `build.yml` referenziert nur der
+Job `sign` diese Umgebung; Workflows auf anderen Zweigen bekommen die Developer-ID-Identität
 dadurch nicht. Für eine spätere Azure-Federation lautet das OIDC-Subject
 entsprechend `repo:Subunit-UG/echo-releases:environment:release-signing`.
 
@@ -192,7 +235,7 @@ fehlendem `minisign` übersprungen. Im [GitHub-Contract-Lauf](https://github.com
 bestehen alle 71 Tests ohne Auslassung; die synthetischen Hosted-Prüfungen
 bestehen ebenfalls auf allen vier Build-Runnern. Der Azure-Vertrag erlaubt Azure-Aktionen und
 -Variablen ausschließlich in Schritten mit der exakten Windows-/Backend-Bedingung.
-`id-token: write` ist ausschließlich auf Job-Ebene im Build-/Signierjob erlaubt;
+`id-token: write` ist ausschließlich auf Job-Ebene im Job `sign` erlaubt;
 GitHub bietet keine Berechtigungen pro Schritt. Workflow-weite Berechtigungen
 und OIDC in anderen Jobs werden abgewiesen. Negative Tests erfassen alle drei
 Azure-Schritte sowie beide OIDC-Regeln und eine globale Azure-Variable.

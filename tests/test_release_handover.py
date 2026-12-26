@@ -19,6 +19,8 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+CONTRACT = (ROOT / ".github/workflows/release-contract.yml").read_text(encoding="utf-8")
 SIGNING = ROOT / "scripts/signing"
 HANDOVER = ROOT / "scripts/release-handover.py"
 SEALER = ROOT / "scripts/release-handover.mjs"
@@ -28,6 +30,145 @@ TAG, VERSION = "v0.6.96", "0.6.96"
 SPEC = importlib.util.spec_from_file_location("make_source", ROOT / "tests/fixtures/signing-handover/make_source.py")
 fixture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fixture)
+
+# Everything the job that runs private code may read.
+BUILD_SECRETS = {"ECHO_TAURI_DEPLOY_KEY", "ECHO_SENTRY_DSN", "VITE_SENTRY_DSN"}
+
+
+def job(workflow: str, name: str) -> str:
+    match = re.search(rf"(?ms)^  {name}:\n.*?(?=^  (?:#|[a-z_-]+:\n)|\Z)", workflow)
+    if match is None:
+        raise AssertionError(f"job missing: {name}")
+    return "\n".join(line for line in match.group(0).splitlines() if not line.lstrip().startswith("#")) + "\n"
+
+
+def steps(block: str) -> list[str]:
+    return re.findall(r"(?ms)^      - .*?(?=^      - |\Z)", block)
+
+
+def authority_errors(workflow: str) -> list[str]:
+    errors = []
+    build, sign = job(workflow, "build"), job(workflow, "sign")
+    for block in re.findall(r"(?ms)^  [a-z_]+:\n.*?(?=^  [a-z_]+:\n|\Z)", workflow.split("\njobs:\n", 1)[1]):
+        name = block.split(":", 1)[0].strip()
+        if "confidential-tauri" in block and name != "build":
+            errors.append(f"{name}: compiles the private source")
+        signing = re.search(r"secrets\.(?:APPLE_|TAURI_SIGNING_|AZURE_|RELEASE_HANDOVER_)", block)
+        if name != "sign" and (signing or "environment:" in block or "id-token" in block):
+            errors.append(f"{name}: holds signing authority")
+
+    if set(re.findall(r"secrets\.([A-Za-z0-9_]+)", build)) != BUILD_SECRETS:
+        errors.append("build: unexpected secrets")
+    if "github.token" in build or "secrets[" in build or "toJSON(secrets" in build:
+        errors.append("build: reads a token or the whole secret set")
+    if re.findall(r"(?m)^    permissions:\n((?:^      .*\n)+)", build) != ["      contents: read\n"]:
+        errors.append("build: more than read access to this repository")
+    if re.search(r"(?m)^\s+(?:releaseId|tagName|releaseName|uploadPlainBinary):", build):
+        errors.append("build: can address a release")
+
+    if "SOURCE_REPO" in sign or "DEPLOY_KEY" in sign or "_release-tauri" in sign:
+        errors.append("sign: checks out private or build-only code")
+    if re.findall(r"uses: actions/checkout@", sign) != ["uses: actions/checkout@"]:
+        errors.append("sign: expected only the checkout of this repository")
+    if re.search(r"(?m)^\s+(?:cache|cache-dependency-path):|actions/cache|package-manager-cache: true", sign) \
+            or sign.count("package-manager-cache: false") != sign.count("uses: actions/setup-node@"):
+        errors.append("sign: restores a cache that the build job can write")
+    installs = re.findall(r"npm (?:ci|install|i)\b.*", sign)
+    if installs != ["npm ci --ignore-scripts --no-audit --no-fund"]:
+        errors.append("sign: only the locked Tauri CLI may be installed, without scripts")
+    if not re.search(r"\n    needs: \[prepare, reserve, build\]\n    if: needs\.prepare\.outputs\.should_build == 'true'\n", sign):
+        errors.append("sign: does not wait for the complete build")
+
+    opened = [step for step in steps(sign) if "secrets.RELEASE_HANDOVER_PRIVATE_KEY" in step]
+    if len(opened) != 1 or "HANDOVER_SHA256: ${{ needs.build.outputs[" not in opened[0]:
+        errors.append("sign: the handover is not bound to the digest of the build job")
+    unpacked = [step for step in steps(sign) if "release-handover.py unpack" in step]
+    if len(unpacked) != 1 or "secrets." in unpacked[0]:
+        errors.append("sign: the archive is unpacked next to a secret")
+    order = ["release-handover.mjs open", "release-handover.py unpack", "secrets.APPLE_CERTIFICATE }}",
+             "signed-release.sh bundle", "xcrun stapler staple", "signed-release.sh upload"]
+    places = [sign.find(marker) for marker in order]
+    if -1 in places or places != sorted(places):
+        errors.append("sign: steps are missing or out of order")
+    for name in ("verify_updater_trust", "verify_macos_platform_trust", "verify_windows_platform_trust",
+                 "platform_trust", "publish"):
+        if not re.search(r"\n    needs: \[prepare, reserve, sign[,\]]", job(workflow, name)):
+            errors.append(f"{name}: does not wait for the signed files")
+    return errors
+
+
+class AuthorityBoundary(unittest.TestCase):
+    def test_build_and_signing_are_separate(self) -> None:
+        self.assertEqual(authority_errors(BUILD), [])
+
+    def test_each_weakened_boundary_is_detected(self) -> None:
+        def replaced(old: str, new: str) -> str:
+            self.assertIn(old, BUILD)
+            return BUILD.replace(old, new, 1)
+
+        build_head = "    permissions:\n      contents: read\n    outputs:"
+        compile_env = "          VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}\n        with:\n"
+        sign_npm = "npm ci --ignore-scripts --no-audit --no-fund"
+        mutations = {
+            "protected environment in the build job": replaced(build_head, "    environment: release-signing\n" + build_head),
+            "write access in the build job": replaced(build_head, build_head.replace("read", "write")),
+            "OIDC in the build job": replaced(build_head, build_head.replace("read\n", "read\n      id-token: write\n")),
+            "default permissions in the build job": replaced(build_head, "    outputs:"),
+            "updater key in the build job": replaced(compile_env, compile_env.replace(
+                "        with:\n", "          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n        with:\n")),
+            "token in the build job": replaced(compile_env, compile_env.replace(
+                "        with:\n", "          GITHUB_TOKEN: ${{ github.token }}\n        with:\n")),
+            "upload from the build job": replaced(compile_env, compile_env + "          releaseId: 1\n"),
+            "private source in the sign job": replaced(
+                "      - name: Select the build job's Xcode\n",
+                '      - run: git clone "git@github.com:$SOURCE_REPO.git" .\n      - name: Select the build job\'s Xcode\n'),
+            "install scripts in the sign job": replaced(sign_npm, sign_npm.replace(" --ignore-scripts", "")),
+            "cache in the sign job": replaced("package-manager-cache: false", "cache: npm"),
+            "digest from the artifact itself": replaced("HANDOVER_SHA256: ${{ needs.build.outputs[", "HANDOVER_SHA256: ${{ steps.x.outputs["),
+            "secret next to the archive": replaced(
+                "      - name: Rebuild the bundle workspace\n        shell: bash\n",
+                "      - name: Rebuild the bundle workspace\n        shell: bash\n        env:\n"
+                "          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n"),
+            "signing without the complete build": replaced("needs: [prepare, reserve, build]", "needs: [prepare, reserve]"),
+            "publishing without the sign job": replaced(
+                "needs: [prepare, reserve, sign, verify_updater_trust, platform_trust]",
+                "needs: [prepare, reserve, build, verify_updater_trust, platform_trust]"),
+        }
+        for label, mutated in mutations.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(authority_errors(mutated), [])
+
+    def test_every_build_row_has_its_own_digest_and_artifact(self) -> None:
+        build, sign = job(BUILD, "build"), job(BUILD, "sign")
+        rows = {"Linux-X64", "Windows-X64", "Windows-ARM64", "macOS-ARM64"}
+        outputs = re.findall(r"(?m)^      (\S+): \$\{\{ steps\.handover\.outputs\.(\S+) \}\}$", build)
+        self.assertEqual({(row, row) for row in rows}, set(outputs))
+        self.assertIn('echo "$RUNNER_OS-$RUNNER_ARCH=$digest" >> "$GITHUB_OUTPUT"', build)
+        self.assertIn("needs.build.outputs[format('{0}-{1}', runner.os, runner.arch)]", sign)
+        self.assertEqual(BUILD.count("name: handover-${{ runner.os }}-${{ runner.arch }}\n"), 2)
+        hosts = re.findall(r"(?m)^          - platform: (\S+)$", build)
+        self.assertEqual(re.search(r"(?m)^        platform: \[(.*)\]$", sign).group(1).split(", "), hosts)
+
+    def test_only_the_encrypted_file_is_uploaded(self) -> None:
+        uploads = [step for step in steps(BUILD) if "actions/upload-artifact@" in step]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("path: ${{ runner.temp }}/handover/unsigned.sealed\n", uploads[0])
+        self.assertIn("if-no-files-found: error\n", uploads[0])
+
+    def test_key_is_checked_before_a_draft_is_reserved(self) -> None:
+        prepare = job(BUILD, "prepare")
+        self.assertIn("run: node scripts/release-handover.mjs check-key\n", prepare)
+
+    def test_changes_trigger_the_contract(self) -> None:
+        for path in ("scripts/release-handover.py", "scripts/release-handover.mjs", "scripts/signed-release.sh",
+                     "scripts/signing/**", "tests/test_release_handover.py", "tests/fixtures/signing-handover/**"):
+            self.assertEqual(CONTRACT.count(f'"{path}"'), 2, path)
+
+    def test_rehearsal_runs_on_every_release_runner_without_credentials(self) -> None:
+        rehearsal = job(CONTRACT, "signing-rehearsal")
+        self.assertIn("platform: [ubuntu-24.04, macos-15, windows-latest, windows-11-arm]", rehearsal)
+        self.assertIn("bash tests/fixtures/signing-handover/rehearse.sh", rehearsal)
+        self.assertNotRegex(rehearsal, r"secrets\.|environment:|: write|SOURCE_REPO")
 
 
 class SourceCase(unittest.TestCase):

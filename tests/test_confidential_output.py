@@ -37,6 +37,7 @@ def confidential_contract(texts):
             'bash _release-ci/scripts/run-confidential.sh node': 1,
             'bash _release-ci/scripts/run-confidential.sh npm ci': 1,
             'uses: ./_release-ci/.github/actions/confidential-tauri': 1,
+            'bash _release-ci/scripts/run-confidential.sh bash _release-ci/scripts/signed-release.sh bundle': 1,
             'bash scripts/run-confidential.sh bash -s -- "$expected"': 1,
             'bash scripts/run-confidential.sh python3 scripts/verify-updater-signatures.py': 1,
         },
@@ -59,13 +60,14 @@ def confidential_contract(texts):
                 raise AssertionError(f'unprotected private boundary: {workflow}: {command}')
         if re.search(r'(?m)^\s*(?:run:\s*)?(?:npm |cargo |node <<|python3 - "\$TAG")', texts[workflow]):
             raise AssertionError('direct private tool invocation bypasses the boundary')
-    for text, count in ((build, 1), (pr, 2)):
-        for guard in ('if [ -e "$path" ] || [ -L "$path" ]; then',
-                      'repository: ${{ github.repository }}', 'ref: ${{ github.sha }}',
-                      'path: _release-ci'):
-            if text.count(guard) != count:
+    # The sign job of build.yml checks out the controls too, on a runner without a private checkout.
+    for text, count, checkouts in ((build, 1, 2), (pr, 2, 2)):
+        if text.count('if [ -e "$path" ] || [ -L "$path" ]; then') != count:
+            raise AssertionError('private checkouts need a collision guard')
+        for control in ('repository: ${{ github.repository }}', 'ref: ${{ github.sha }}', 'path: _release-ci'):
+            if text.count(control) != checkouts:
                 raise AssertionError('public controls must be independently checked out behind a collision guard')
-        if text.count('persist-credentials: false') != count + (text is build):
+        if text.count('persist-credentials: false') != checkouts + (text is build):
             raise AssertionError('trusted checkouts must not persist credentials')
     if f'ref: {PIN}' not in build or 'repository: tauri-apps/tauri-action' not in build:
         raise AssertionError('upstream action pin changed')
