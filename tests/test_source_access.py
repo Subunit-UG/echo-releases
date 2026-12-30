@@ -1,0 +1,139 @@
+"""Contract for the read access to the private source: app token, sealed handover, revocation, daily probe.
+
+Network and GitHub are replaced by stand-ins on PATH. Checked: the token never shows up in output, files, command lines or the
+environment of later commands, and it is revoked before anything else runs.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+WORKFLOWS = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
+TOKEN = "ghs_" + "A1b2" * 9
+RUN = {"GITHUB_RUN_ID": "4711", "GITHUB_RUN_ATTEMPT": "1"}
+# Generates one key pair for this test run and seals TOKEN for another repository, run or attempt on request.
+SEAL = """
+import { generateKeyPairSync } from "node:crypto";
+import { seal } from "%s";
+const pair = generateKeyPairSync("rsa", { modulusLength: 3072, publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+const run = { GITHUB_RUN_ID: "4711", GITHUB_RUN_ATTEMPT: "1" };
+const make = (repository, env) => seal(process.env.TOKEN, repository, { ...run, ...env }, pair.publicKey);
+console.log(JSON.stringify({ key: pair.privateKey, good: make("echo-app"), foreign: make("infra-auth"), run: make("echo-app", { GITHUB_RUN_ID: "4712" }), attempt: make("echo-app", { GITHUB_RUN_ATTEMPT: "2" }) }));
+""" % (ROOT / "scripts/source-token.mjs").as_uri()
+
+
+def sealed_values() -> dict:
+    import json
+    result = subprocess.run(["node", "--input-type=module", "-e", SEAL], env={**os.environ, "TOKEN": TOKEN}, capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
+class Shell(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sealed = sealed_values()
+
+    def run_shell(self, script: str, env: dict | None = None, revoke: str = "204", scope: str = "", status: str = "200") -> dict:
+        root = pathlib.Path(tempfile.mkdtemp(prefix="source-access-test-"))
+        try:
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            fakes = {
+                "git": 'printf "git %s\\n" "$*" >> "$LOG/calls"; env | grep -E "^(GIT_|SOURCE_)" | sort > "$LOG/git-env"; exit "${GIT_STATUS:-0}"',
+                "ssh": 'echo ssh >> "$LOG/calls"',
+                "curl": 'printf "curl %s\\n" "$*" >> "$LOG/calls"; cat > "$LOG/stdin"\n'
+                        'case "$*" in *"-w "*"-X DELETE"*) printf %s "$REVOKE" ;; *"-X DELETE"*) ;; */installation/repositories*) printf %s "$SCOPE" ;; */repos/*) printf %s "$STATUS" ;; esac',
+            }
+            for name, body in fakes.items():
+                (bin_dir / name).write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+                (bin_dir / name).chmod(0o755)
+            full = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root), "LOG": str(root), "REVOKE": revoke, "SCOPE": scope, "STATUS": status, **RUN, **(env or {})}
+            result = subprocess.run(["bash", "-c", f"set -euo pipefail\n{script}"], cwd=ROOT, env=full, capture_output=True, text=True, check=False)
+            read = lambda name: (root / name).read_text(encoding="utf-8") if (root / name).exists() else ""
+            seen = {"status": result.returncode, "out": result.stdout + result.stderr, "calls": read("calls"), "git": read("git-env"), "stdin": read("stdin")}
+            self.assertNotIn(TOKEN, seen["out"] + seen["calls"])
+            self.assertNotIn(base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode(), seen["out"] + seen["calls"])
+            self.assertNotIn("PRIVATE KEY", seen["out"] + seen["calls"] + seen["git"])
+            return seen
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def checkout(self, value: str = "good", after: str = "", **options) -> dict:
+        env = {"SOURCE_SEALED_TOKEN": self.sealed.get(value, value), "SOURCE_HANDOVER_KEY": self.sealed["key"], **options.pop("env", {})}
+        return self.run_shell("source scripts/source-access.sh\nsource_access_open\ngit clone x\nsource_access_close\n"
+                              'echo DONE\nenv | grep -E "^(GIT_CONFIG|SOURCE_(SEALED|READ|HANDOVER))" || true\n' + after, env, **options)
+
+    def test_sealed_token_reaches_git_only_and_is_revoked_before_anything_else(self) -> None:
+        seen = self.checkout()
+        self.assertEqual((seen["status"], seen["out"]), (0, "DONE\n"))
+        self.assertIn("GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode() + "\n", seen["git"])
+        for line in ("GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_KEY_1=credential.helper", "GIT_CONFIG_VALUE_1=", "GIT_CONFIG_VALUE_2=false", "GIT_TERMINAL_PROMPT=0"):
+            self.assertIn(line, seen["git"].splitlines())
+        self.assertNotRegex(seen["git"], r"(?m)^SOURCE_(SEALED|READ|HANDOVER)")
+        self.assertEqual(seen["stdin"], f'header = "Authorization: Bearer {TOKEN}"\n')
+        self.assertRegex(seen["calls"], r"\Agit clone x\ncurl .*-X DELETE .*https://api\.github\.com/installation/token\n\Z")
+
+    def test_unconfirmed_revocation_stops_the_job(self) -> None:
+        for revoke in ("401", "500", ""):
+            with self.subTest(revoke=revoke):
+                seen = self.checkout(revoke=revoke)
+                self.assertEqual(seen["status"], 69)
+                self.assertNotIn("DONE", seen["out"])
+
+    def test_failed_git_command_still_revokes(self) -> None:
+        seen = self.checkout(env={"GIT_STATUS": "21"})
+        self.assertEqual(seen["status"], 21)
+        self.assertEqual(seen["calls"].count("-X DELETE"), 1)
+
+    def test_tokens_for_anything_else_are_refused_before_any_call(self) -> None:
+        for value in ("foreign", "run", "attempt", TOKEN, "v1.a.b.c.d"):
+            with self.subTest(value=value[:8]):
+                seen = self.checkout(value)
+                self.assertEqual((seen["status"], seen["calls"]), (65, ""))
+        for env in ({}, {"SOURCE_READ_TOKEN": "gho_" + "A" * 36}, {"SOURCE_READ_TOKEN": TOKEN + '\nheader = "X: y"'}):
+            with self.subTest(env=list(env)):
+                seen = self.run_shell("source scripts/source-access.sh\nsource_access_open\ngit clone x\n", env)
+                self.assertEqual((seen["status"], seen["calls"]), (65, ""))
+
+    def test_issuing_job_keeps_its_token_for_the_next_step(self) -> None:
+        seen = self.run_shell("source scripts/source-access.sh\nsource_access_open\ngit ls-remote x\nsource_access_close\necho DONE\n", {"SOURCE_READ_TOKEN": TOKEN})
+        self.assertEqual((seen["status"], seen["out"], seen["calls"]), (0, "DONE\n", "git ls-remote x\n"))
+
+    def test_probe_needs_a_readable_source_and_an_exact_scope(self) -> None:
+        good = '{"total_count":1,"repositories":[{"name":"echo-app"}]}'
+        probe = "bash scripts/probe-source-access.sh echo-app"
+        seen = self.run_shell(probe, {"SOURCE_READ_TOKEN": TOKEN}, scope=good)
+        self.assertEqual((seen["status"], seen["out"]), (0, "PASS source-access echo-app\n"))
+        self.assertIn("-X DELETE", seen["calls"].splitlines()[-1])
+        for options in ({"scope": good, "status": "404"}, {"scope": good.replace(":1,", ":2,")}, {"scope": good.replace("echo-app", "infra-auth")}, {"scope": ""}):
+            with self.subTest(options=options):
+                seen = self.run_shell(probe, {"SOURCE_READ_TOKEN": TOKEN}, **options)
+                self.assertEqual(seen["status"], 1)
+                self.assertNotIn("PASS", seen["out"])
+        self.assertEqual(self.run_shell(probe)["status"], 65)
+        for args in ("infra-auth", "echo-app extra", ""):
+            self.assertEqual(self.run_shell(f"bash scripts/probe-source-access.sh {args}", {"SOURCE_READ_TOKEN": TOKEN})["status"], 64)
+
+    def test_stored_public_key_seals_for_this_source_only(self) -> None:
+        self.assertEqual([path.name for path in (ROOT / "config/source-handover").iterdir()], ["echo-app.pem"])
+        seen = self.run_shell("node scripts/source-token.mjs seal echo-app echo-app", {"SOURCE_READ_TOKEN": TOKEN})
+        self.assertRegex(seen["out"], r"\Av1(?:\.[A-Za-z0-9_-]+){4}\Z")
+        self.assertEqual(self.run_shell("node scripts/source-token.mjs seal echo-app other", {"SOURCE_READ_TOKEN": TOKEN})["status"], 65)
+
+
+class ContractTrigger(unittest.TestCase):
+    def test_changes_trigger_the_contract(self) -> None:
+        for path in ("scripts/probe-source-access.sh", "scripts/source-access.sh", "scripts/source-token.mjs", "config/source-handover/**", "tests/test_source_access.py"):
+            with self.subTest(path=path):
+                self.assertEqual(WORKFLOWS["release-contract.yml"].count(f'- "{path}"'), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
