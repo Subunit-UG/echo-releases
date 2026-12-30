@@ -67,7 +67,11 @@ def confidential_contract(texts):
         for control in ('repository: ${{ github.repository }}', 'ref: ${{ github.sha }}', 'path: _release-ci'):
             if text.count(control) != checkouts:
                 raise AssertionError('public controls must be independently checked out behind a collision guard')
-        if text.count('persist-credentials: false') != checkouts + (text is build):
+        # Every private checkout is preceded by one of the public access tools, which leave the workspace again.
+        if text.count('path: _source-access\n          persist-credentials: false\n') != count or \
+                text.count('run: mv _source-access "$RUNNER_TEMP/source-access"\n') != count:
+            raise AssertionError('access tools must stay outside the private checkout')
+        if text.count('persist-credentials: false') != checkouts + count + (text is build):
             raise AssertionError('trusted checkouts must not persist credentials')
     if f'ref: {PIN}' not in build or 'repository: tauri-apps/tauri-action' not in build:
         raise AssertionError('upstream action pin changed')

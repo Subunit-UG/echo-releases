@@ -1,7 +1,6 @@
-# Deploy-key probe: the release build, the release poller and the PR check read the private source repository with the
-# read-only deploy key in ECHO_TAURI_DEPLOY_KEY. A key that disappears from the source repository would otherwise show
-# up only at the next release. Daily (and on demand) this run checks that the key can still read the repository
-# (git ls-remote). Output is PASS/FAIL only, never refs or key material.
+# Source access probe: the release build, the release poller and the PR check read the private source through a read-only app.
+# Lost access would otherwise show up only at the next release. Daily (and on demand) this run checks that the app can still
+# read the source and that its token reaches nothing else. Output is PASS/FAIL only, never refs or key material.
 
 name: Deploy-key probe
 
@@ -19,15 +18,27 @@ concurrency:
 
 jobs:
   probe:
-    name: Read access per deploy key
+    name: Read access to the source
     runs-on: ubuntu-24.04
+    environment:
+      name: source-read
+      deployment: false
     timeout-minutes: 5
     steps:
       - name: Check out public probe tools
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2, immutable
         with:
           persist-credentials: false
-      - name: ECHO_TAURI_DEPLOY_KEY → Subunit-UG/echo-app
+      - name: Issue a read token for the source only
+        id: source
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2, immutable
+        with:
+          app-id: ${{ vars.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+          owner: Subunit-UG
+          repositories: echo-app
+          permission-contents: read
+      - name: Read the source
         env:
-          SOURCE_DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
-        run: bash scripts/probe-deploy-key.sh ECHO_TAURI_DEPLOY_KEY Subunit-UG/echo-app
+          SOURCE_READ_TOKEN: ${{ steps.source.outputs.token }}
+        run: bash scripts/probe-source-access.sh echo-app

@@ -32,7 +32,7 @@ fixture = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fixture)
 
 # Everything the job that runs private code may read.
-BUILD_SECRETS = {"ECHO_TAURI_DEPLOY_KEY", "ECHO_SENTRY_DSN", "VITE_SENTRY_DSN"}
+BUILD_SECRETS = {"SOURCE_HANDOVER_PRIVATE_KEY", "ECHO_SENTRY_DSN", "VITE_SENTRY_DSN"}
 
 
 def job(workflow: str, name: str) -> str:
@@ -46,6 +46,16 @@ def steps(block: str) -> list[str]:
     return re.findall(r"(?ms)^      - .*?(?=^      - |\Z)", block)
 
 
+# Environments that only open read access to the source. Every other environment belongs to the sign job.
+READ_ENVIRONMENTS = {"prepare": ["source-read"], "build": ["source-use-echo-app"], "verify_updater_trust": ["source-use-echo-app"]}
+
+
+def environments(block: str) -> list[str]:
+    """Every environment of a job; an unknown spelling is returned as it is and therefore never matches."""
+    plain = "    environment:\n      name: "
+    return [block[m.end():].split("\n", 1)[0] if m.group(0) == plain else m.group(0) for m in re.finditer(plain + r"|(?m:^\s+environment:.*$)", block)]
+
+
 def authority_errors(workflow: str) -> list[str]:
     errors = []
     build, sign = job(workflow, "build"), job(workflow, "sign")
@@ -54,7 +64,7 @@ def authority_errors(workflow: str) -> list[str]:
         if "confidential-tauri" in block and name != "build":
             errors.append(f"{name}: compiles the private source")
         signing = re.search(r"secrets\.(?:APPLE_|TAURI_SIGNING_|AZURE_|RELEASE_HANDOVER_)", block)
-        if name != "sign" and (signing or "environment:" in block or "id-token" in block):
+        if name != "sign" and (signing or environments(block) != READ_ENVIRONMENTS.get(name, []) or "id-token" in block):
             errors.append(f"{name}: holds signing authority")
 
     if set(re.findall(r"secrets\.([A-Za-z0-9_]+)", build)) != BUILD_SECRETS:
@@ -111,6 +121,9 @@ class AuthorityBoundary(unittest.TestCase):
         sign_npm = "npm ci --ignore-scripts --no-audit --no-fund"
         mutations = {
             "protected environment in the build job": replaced(build_head, "    environment: release-signing\n" + build_head),
+            "app key in the build job": replaced(compile_env, compile_env.replace(
+                "        with:\n", "          KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}\n        with:\n")),
+            "issuing environment in the build job": replaced("      name: source-use-echo-app\n", "      name: source-read\n"),
             "write access in the build job": replaced(build_head, build_head.replace("read", "write")),
             "OIDC in the build job": replaced(build_head, build_head.replace("read\n", "read\n      id-token: write\n")),
             "default permissions in the build job": replaced(build_head, "    outputs:"),
@@ -121,7 +134,7 @@ class AuthorityBoundary(unittest.TestCase):
             "upload from the build job": replaced(compile_env, compile_env + "          releaseId: 1\n"),
             "private source in the sign job": replaced(
                 "      - name: Select the build job's Xcode\n",
-                '      - run: git clone "git@github.com:$SOURCE_REPO.git" .\n      - name: Select the build job\'s Xcode\n'),
+                '      - run: git clone "https://github.com/$SOURCE_REPO.git" .\n      - name: Select the build job\'s Xcode\n'),
             "install scripts in the sign job": replaced(sign_npm, sign_npm.replace(" --ignore-scripts", "")),
             "cache in the sign job": replaced("package-manager-cache: false", "cache: npm"),
             "digest from the artifact itself": replaced("HANDOVER_SHA256: ${{ needs.build.outputs[", "HANDOVER_SHA256: ${{ steps.x.outputs["),

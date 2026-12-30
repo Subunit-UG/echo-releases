@@ -6,8 +6,8 @@
 # 2026-08-06: die dispatchten pr-/win-check-Runs 31125729835/31125731121 standen
 # 15 min mit `runner_name: ""` und 0 Steps, Job-Conclusion `cancelled`,
 # Run-Conclusion `failure`; PR #142 wurde drei Minuten später ungeprüft gemerged).
-# `echo-releases` ist public → Minuten GRATIS. Der Quellcode wird per read-only
-# Deploy-Key ausgecheckt (bewährtes Muster: build.yml in diesem Repo).
+# `echo-releases` ist public → Minuten GRATIS. Der Quellcode wird nur lesend
+# mit einem kurzlebigen Token ausgecheckt (bewährtes Muster: build.yml in diesem Repo).
 #
 # ZWEITER GRUND — im privaten echo-tauri ist ein ECHTES Gate technisch unmöglich:
 # Branch-Protection und Rulesets sind auf dem aktuellen Plan für private Repos
@@ -57,7 +57,7 @@
 #   • KEIN RUST_BACKTRACE: bewusst NICHT gesetzt. Ein Backtrace würde bei rotem
 #     Test zusätzliche Dateipfade und Frames aus privatem Code drucken.
 #   • KEINE SIGNING-/SENTRY-SECRETS: dieser Job zieht ausschliesslich
-#     ECHO_TAURI_DEPLOY_KEY (read_only: true, verifiziert). APPLE_*, TAURI_SIGNING_*
+#     den Übergabeschlüssel für das versiegelte Lesetoken. APPLE_*, TAURI_SIGNING_*
 #     und *_SENTRY_DSN bleibt er nicht an. echo-tauris eigene pr-check/win-check
 #     referenzieren `secrets.` kein einziges Mal — der Check braucht keine.
 #   • REF-VALIDIERUNG: der dispatch-Input wird gegen einen engen Zeichensatz
@@ -106,29 +106,45 @@ env:
   # Bewusst NICHT gesetzt: RUST_BACKTRACE; Diagnostik bleibt vertraulich.
 
 jobs:
+  access_linux:
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
   # ── Linux-Gate: Frontend-Build + cargo check + cargo test ──────────────────
   # Spiegelt echo-tauri/.github/workflows/pr-check.yml. Default-Features ziehen
   # kein whisper-rs-sys → kein cmake/LLVM nötig, darum schnell.
   linux:
     name: tsc + vite + cargo check + test
+    needs: access_linux
     runs-on: ubuntu-latest
+    environment:
+      name: source-use-echo-app
+      deployment: false
     # Kappt einen hängenden Compile. (Wartezeit in der Runner-Queue zählt hier
     # NICHT mit — timeout-minutes läuft erst ab Job-Start.)
     # Builds deliberately compile without a shared private target cache. Allow
     # enough time for a cold dependency graph on the public hosted runner.
     timeout-minutes: 45
     steps:
-      # Manueller git clone statt actions/checkout+ssh-key: identisch zu build.yml,
-      # dort auf ubuntu/windows/macos/windows-arm bewährt. Ref + Key kommen über
-      # `env:` und nicht inline in die Skriptzeile → keine Expression-Injection.
-      # Der Schlüssel wird direkt nach dem Clone gelöscht und landet nicht in der
-      # git-config (kein Zugriff für npm/cargo-Skripte).
-      - name: Quellcode auschecken (privat, read-only Deploy-Key)
+      # Ein Git-Aufruf auf allen Plattformen, mit einem Token nur für diese Quelle. Ref und Token kommen über `env:` und
+      # nicht inline in die Skriptzeile. Das Token wird direkt nach dem Clone widerrufen und landet nicht in der
+      # Git-Konfiguration (kein Zugriff für npm/cargo-Skripte).
+      - name: Check out public access tools
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: _source-access
+          persist-credentials: false
+      - name: Keep the access tools outside the private checkout
+        shell: bash
+        run: mv _source-access "$RUNNER_TEMP/source-access"
+      - name: Quellcode auschecken (privat, nur lesend)
         shell: bash
         env:
           SRC_REF: ${{ inputs.ref }}
           SRC_SHA: ${{ inputs.source_sha }}
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs.access_linux.outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           # Ganzer Wert, nicht zeilenweise: genau 40 Hex-Zeichen.
@@ -142,13 +158,10 @@ jobs:
           esac
           printf '%s' "$SRC_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}$' \
             || { echo "::error::ungültiger ref (Zeichensatz)"; exit 1; }
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/echo_ci"
-          chmod 600 "$HOME/.ssh/echo_ci"
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          git clone --depth 1 --branch "$SRC_REF" "git@github.com:$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          git -C src config --unset-all core.sshCommand 2>/dev/null || true
-          rm -f "$HOME/.ssh/echo_ci"
+          source "$RUNNER_TEMP/source-access/scripts/source-access.sh"
+          source_access_open
+          git clone --depth 1 --branch "$SRC_REF" "https://github.com/$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+          source_access_close
           if [ -n "$SRC_SHA" ] && [ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]; then
             echo "::error::$SRC_REF steht nicht auf source_sha"; exit 1
           fi
@@ -280,6 +293,11 @@ jobs:
             echo "- Geprüft: tsc + vite · cargo check · cargo test (echo) · clippy (advisory)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  access_windows:
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
   # ── Windows-Gate: kompiliert den #[cfg(windows)]-Code ───────────────────────
   # Spiegelt echo-tauri/.github/workflows/win-check.yml. Echos OS-spezifischer
   # Eingabe-, Capture- und Fenster-Code steckt hinter
@@ -290,17 +308,30 @@ jobs:
   # plattformneutral und laufen im Linux-Job.
   windows:
     name: cargo check (Windows, cfg(windows)-Code)
+    needs: access_windows
     runs-on: windows-latest
+    environment:
+      name: source-use-echo-app
+      deployment: false
     # 60: Windows-Runner sind beim Kompilieren deutlich langsamer als Linux und
     # der erste Lauf ist cache-kalt (Begründung wie beim Linux-Job).
     timeout-minutes: 60
     steps:
-      - name: Quellcode auschecken (privat, read-only Deploy-Key)
+      - name: Check out public access tools
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: _source-access
+          persist-credentials: false
+      - name: Keep the access tools outside the private checkout
+        shell: bash
+        run: mv _source-access "$RUNNER_TEMP/source-access"
+      - name: Quellcode auschecken (privat, nur lesend)
         shell: bash
         env:
           SRC_REF: ${{ inputs.ref }}
           SRC_SHA: ${{ inputs.source_sha }}
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs.access_windows.outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           # Ganzer Wert, nicht zeilenweise: genau 40 Hex-Zeichen.
@@ -312,13 +343,10 @@ jobs:
           esac
           printf '%s' "$SRC_REF" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._/-]{0,180}$' \
             || { echo "::error::ungültiger ref (Zeichensatz)"; exit 1; }
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_KEY" > "$HOME/.ssh/echo_ci"
-          chmod 600 "$HOME/.ssh/echo_ci"
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          git clone --depth 1 --branch "$SRC_REF" "git@github.com:$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          git -C src config --unset-all core.sshCommand 2>/dev/null || true
-          rm -f "$HOME/.ssh/echo_ci"
+          source "$RUNNER_TEMP/source-access/scripts/source-access.sh"
+          source_access_open
+          git clone --depth 1 --branch "$SRC_REF" "https://github.com/$SOURCE_REPO.git" src >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+          source_access_close
           if [ -n "$SRC_SHA" ] && [ "$(git -C src rev-parse HEAD)" != "$SRC_SHA" ]; then
             echo "::error::$SRC_REF steht nicht auf source_sha"; exit 1
           fi

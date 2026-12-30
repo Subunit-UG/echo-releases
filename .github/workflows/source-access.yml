@@ -1,0 +1,52 @@
+# Issues read access to the private source, not startable on its own. The app key exists only in this short job, which never
+# sees private code. The job that checks out and runs the source receives the token sealed and only for this run.
+
+name: Source access (called)
+
+on:
+  workflow_call:
+    # The caller has to name the secret, but holds no value: the job below gets it from its environment source-read.
+    secrets:
+      CI_READ_APP_PRIVATE_KEY:
+        required: false
+    outputs:
+      sealed:
+        value: ${{ jobs.issue.outputs.sealed }}
+
+permissions:
+  contents: read
+
+jobs:
+  issue:
+    name: Issue read token
+    runs-on: ubuntu-24.04
+    environment:
+      name: source-read
+      deployment: false
+    timeout-minutes: 5
+    outputs:
+      sealed: ${{ steps.seal.outputs.sealed }}
+    steps:
+      - name: Check out public access tools
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # The checkout job revokes the token as soon as the source is there; this job must not do it before that.
+      - name: Issue a read token for the source only
+        id: source
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2, immutable
+        with:
+          app-id: ${{ vars.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+          owner: Subunit-UG
+          repositories: echo-app
+          permission-contents: read
+          skip-token-revoke: true
+      - name: Seal the token for the checkout job
+        id: seal
+        env:
+          SOURCE_READ_TOKEN: ${{ steps.source.outputs.token }}
+        run: |
+          set -euo pipefail
+          sealed=$(node scripts/source-token.mjs seal echo-app echo-app)
+          echo "sealed=$sealed" >> "$GITHUB_OUTPUT"

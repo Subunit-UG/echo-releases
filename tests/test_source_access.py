@@ -1,7 +1,7 @@
 """Contract for the read access to the private source: app token, sealed handover, revocation, daily probe.
 
 Network and GitHub are replaced by stand-ins on PATH. Checked: the token never shows up in output, files, command lines or the
-environment of later commands, and it is revoked before anything else runs.
+environment of later commands; it is revoked before private code runs; the app key never reaches a job with private code.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / ".github/workflows").glob("*.yml"))}
 TOKEN = "ghs_" + "A1b2" * 9
 RUN = {"GITHUB_RUN_ID": "4711", "GITHUB_RUN_ATTEMPT": "1"}
+APP, HANDOVER = "secrets.CI_READ_APP_PRIVATE_KEY", "secrets.SOURCE_HANDOVER_PRIVATE_KEY"
 # Generates one key pair for this test run and seals TOKEN for another repository, run or attempt on request.
 SEAL = """
 import { generateKeyPairSync } from "node:crypto";
@@ -128,9 +129,99 @@ class Shell(unittest.TestCase):
         self.assertEqual(self.run_shell("node scripts/source-token.mjs seal echo-app other", {"SOURCE_READ_TOKEN": TOKEN})["status"], 65)
 
 
-class ContractTrigger(unittest.TestCase):
-    def test_changes_trigger_the_contract(self) -> None:
-        for path in ("scripts/probe-source-access.sh", "scripts/source-access.sh", "scripts/source-token.mjs", "config/source-handover/**", "tests/test_source_access.py"):
+def jobs(text: str) -> dict[str, str]:
+    body = text.split("\njobs:\n", 1)[1]
+    heads = list(re.finditer(r"(?m)^  ([A-Za-z0-9_-]+):[ \t]*$", body))
+    return {m.group(1): body[m.start():(heads[i + 1].start() if i + 1 < len(heads) else len(body))] for i, m in enumerate(heads)}
+
+
+CALL = "    uses: ./.github/workflows/source-access.yml\n    secrets:\n      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}\n"
+ISSUE = ("        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2, immutable\n        with:\n"
+         "          app-id: ${{ vars.CI_READ_APP_ID }}\n          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}\n"
+         "          owner: Subunit-UG\n          repositories: echo-app\n          permission-contents: read\n")
+READ = "    environment:\n      name: source-read\n      deployment: false\n"
+USE = "    environment:\n      name: source-use-echo-app\n      deployment: false\n"
+USERS = {("build.yml", "build"), ("build.yml", "verify_updater_trust"), ("pr-check.yml", "linux"), ("pr-check.yml", "windows"),
+         ("promote-stable.yml", "proof"), ("promote-stable.yml", "publish")}
+HOLDERS = {("build.yml", "prepare"), ("deploy-key-probe.yml", "probe"), ("source-access.yml", "issue")}
+
+
+def access_errors(texts: dict[str, str]) -> list[str]:
+    errors, holders, users = [], set(), set()
+    for file, text in texts.items():
+        parts = jobs(text) if "\njobs:\n" in text else {}
+        if "DEPLOY_KEY" in text:
+            errors.append(f"{file}: still names a deploy key")
+        for name, job in parts.items():
+            where = f"{file}: {name}"
+            if CALL in job:
+                if re.search(r"(?m)^    (?:steps|runs-on|environment|env|with):", job) or job.count("secrets.") != 1:
+                    errors.append(f"{where}: an access job only calls source-access.yml")
+                continue
+            if APP in job or "source-read" in job or "create-github-app-token" in job:
+                holders.add((file, name))
+                if job.count(ISSUE) != 1 or job.count(APP) != 1 or job.count("create-github-app-token") != 1 or READ not in job:
+                    errors.append(f"{where}: token must be read-only, for the source only, in source-read")
+                if re.search(r"run-confidential|_source\b|git (?:clone|checkout)|npm |cargo |pip |apt-get|setup-", job) or HANDOVER in job:
+                    errors.append(f"{where}: private code or packages next to the app key")
+            if HANDOVER in job or "source-use" in job:
+                users.add((file, name))
+                match = re.search(r"          SOURCE_SEALED_TOKEN: \$\{\{ needs(?:\.(access_\w+)|\[matrix\.access\])\.outputs\.sealed \}\}\n          SOURCE_HANDOVER_KEY: \$\{\{ secrets\.SOURCE_HANDOVER_PRIVATE_KEY \}\}\n", job)
+                if not match or job.count(HANDOVER) != 1 or job.count(".outputs.sealed") != 1 or USE not in job:
+                    errors.append(f"{where}: sealed token only in the checkout step and in source-use-echo-app")
+                    continue
+                if "SOURCE_READ_TOKEN" in job:
+                    errors.append(f"{where}: an unsealed token next to private code")
+                wanted = [match.group(1)] if match.group(1) else re.findall(r"(?m)^            access: (\w+)$", job)
+                needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)", job).group(1).split(", ")
+                if len(set(wanted)) != len(wanted) or not set(wanted) <= set(needs) or any(CALL not in parts.get(item, "") for item in wanted):
+                    errors.append(f"{where}: every checkout needs an access job of its own")
+                step = next(part for part in re.split(r"(?m)^      - ", job) if HANDOVER in part)
+                if [step.count("source_access_open\n"), step.count("source_access_close\n")] != [1, 1]:
+                    errors.append(f"{where}: read access must be opened and closed once")
+                elif re.search(r"\bgit (?:-C \S+ )?(?:fetch|clone|ls-remote)", step.split("source_access_close\n")[1] + step.split("source_access_open\n")[0]) \
+                        or "run-confidential" in step.split("source_access_close\n")[0]:
+                    errors.append(f"{where}: read access must end before private code is used")
+        if (APP in text or HANDOVER in text) and re.search(r"(?m)^  (?:pull_request|pull_request_target|push|issue_comment|workflow_run):", text):
+            errors.append(f"{file}: automatic or fork trigger")
+    if holders != HOLDERS:
+        errors.append(f"app key holders: {sorted(holders ^ HOLDERS)}")
+    if users != USERS:
+        errors.append(f"checkout jobs: {sorted(users ^ USERS)}")
+    return errors
+
+
+class AccessContract(unittest.TestCase):
+    def test_app_key_never_meets_private_code(self) -> None:
+        self.assertEqual(access_errors(WORKFLOWS), [])
+
+    def test_each_weakened_boundary_is_detected(self) -> None:
+        cases = {
+            "shared token on two platforms": ("build.yml", "            access: access_windows_arm\n", "            access: access_windows\n"),
+            "write access": ("source-access.yml", "permission-contents: read", "permission-contents: write"),
+            "whole organisation": ("source-access.yml", "          repositories: echo-app\n", ""),
+            "issuing outside its environment": ("source-access.yml", READ, ""),
+            "app key next to private code": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          X: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}\n          SOURCE_SEALED_TOKEN: "),
+            "packages next to the app key": ("build.yml", "      - id: pick\n", "      - run: npm ci\n      - id: pick\n"),
+            "checkout outside its environment": ("promote-stable.yml", USE, ""),
+            "read access left open": ("build.yml", "          source_access_close\n          [ \"$(git rev-parse HEAD)\"", "          [ \"$(git rev-parse HEAD)\""),
+            "unsealed token next to private code": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          SOURCE_READ_TOKEN: x\n          SOURCE_SEALED_TOKEN: "),
+            "fork trigger": ("pr-check.yml", "\non:\n", "\non:\n  pull_request:\n"),
+            "deploy key returns": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          DEPLOY_KEY: x\n          SOURCE_SEALED_TOKEN: "),
+        }
+        for label, (file, before, after) in cases.items():
+            with self.subTest(label=label):
+                self.assertIn(before, WORKFLOWS[file])
+                self.assertNotEqual(access_errors({**WORKFLOWS, file: WORKFLOWS[file].replace(before, after, 1)}), [])
+
+    def test_probe_runs_daily_and_on_demand_and_changes_trigger_the_contract(self) -> None:
+        probe = WORKFLOWS["deploy-key-probe.yml"]
+        self.assertRegex(probe, r'(?m)^  schedule:\n    - cron: "[0-9]+ [0-9]+ \* \* \*"$')
+        self.assertRegex(probe, r"(?m)^  workflow_dispatch:$")
+        self.assertRegex(probe, r"(?m)^permissions:\n  contents: read$")
+        self.assertIn("run: bash scripts/probe-source-access.sh echo-app\n", probe)
+        for path in ("scripts/probe-source-access.sh", "scripts/source-access.sh", "scripts/source-token.mjs", "config/source-handover/**",
+                     ".github/workflows/source-access.yml", ".github/workflows/deploy-key-probe.yml", "tests/test_source_access.py"):
             with self.subTest(path=path):
                 self.assertEqual(WORKFLOWS["release-contract.yml"].count(f'- "{path}"'), 2)
 

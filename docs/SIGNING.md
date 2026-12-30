@@ -8,7 +8,7 @@ Schlüsselwerte gehören ausschließlich in die Repository-Einstellungen.
 
 | Job | Führt aus | Zugriff |
 | --- | --- | --- |
-| `build` | privaten Quellcode samt Paket- und Bauskripten | Leserechte, Deploy-Key der Quelle, Sentry-Adressen. Keine Umgebung, kein OIDC, keine Signierschlüssel, kein Upload in ein Release. |
+| `build` | privaten Quellcode samt Paket- und Bauskripten | Leserechte, Übergabeschlüssel für das versiegelte Lesetoken, Sentry-Adressen. Nur die Umgebung `source-use-echo-app` (Lesezugang), kein OIDC, keine Signierschlüssel, kein Upload in ein Release. |
 | `sign` | nur Skripte dieses Repositorys und die Tauri-CLI aus `scripts/signing/package-lock.json` | Umgebung `release-signing`, Signierschlüssel, OIDC, Upload in den reservierten Entwurf. Kein Quellcode. |
 
 `sign` startet auf frischen Runnern, sobald alle vier Plattformen gebaut sind.

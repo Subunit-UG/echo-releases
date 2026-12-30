@@ -164,7 +164,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("RELEASE_ID: ${{ needs.reserve.outputs.release_id }}\n"
                       '        run: bash _release-ci/scripts/signed-release.sh upload "$REPO" "$RELEASE_ID" "${TAG#v}"\n',
                       workflow_job_block("sign"))
-        self.assertRegex(WORKFLOW, r"\n  build:\n    needs: \[prepare, reserve\]\n")
+        self.assertRegex(WORKFLOW, r"\n  build:\n    needs: \[prepare, reserve, access_linux, access_windows, access_windows_arm, access_macos\]\n")
         self.assertRegex(WORKFLOW, r"\n  sign:\n    needs: \[prepare, reserve, build\]\n")
         self.assertIn("source_commit: ${{ steps.source.outputs.commit }}", WORKFLOW)
         self.assertIn('[ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ]', WORKFLOW)
@@ -521,7 +521,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
                 secret_names = set(re.findall(r"secrets\.([A-Z0-9_]+)", block))
                 self.assertLessEqual(
                     secret_names,
-                    {"GITHUB_TOKEN", "ECHO_TAURI_DEPLOY_KEY"},
+                    {"GITHUB_TOKEN", "SOURCE_HANDOVER_PRIVATE_KEY"},
                     f"{job} gained a PAT or unrelated secret",
                 )
                 self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", block)
@@ -541,7 +541,7 @@ class ReleaseWorkflowContract(unittest.TestCase):
                     self.assertNotIn(forbidden_write, block)
 
     def test_updater_gate_binds_four_artifacts_and_four_signatures_for_all_versions(self) -> None:
-        self.assertIn("verify_updater_trust:\n    needs: [prepare, reserve, sign]", WORKFLOW)
+        self.assertIn("verify_updater_trust:\n    needs: [prepare, reserve, sign, access_verify]", WORKFLOW)
         self.assertIn("if: needs.prepare.outputs.should_build == 'true'", WORKFLOW)
         self.assertNotIn("requires_platform_trust == 'true'\n    runs-on: ubuntu-24.04", WORKFLOW)
         self.assertIn('names=("$mac" "$linux" "$win64" "$winarm")', WORKFLOW)
@@ -1300,7 +1300,10 @@ class SourceOnMainContract(unittest.TestCase):
         self.assertLess(step.index(check), step.index('echo "commit=$commit" >> "$GITHUB_OUTPUT"'))
         self.assertEqual(step.count('>> "$GITHUB_OUTPUT"'), 1)
         self.assertNotIn("exit 0", step)
-        self.assertIn("EXIT", step.split("trap", 1)[1].split("\n", 1)[0])
+        # Read access ends after the last Git command and before anything else runs.
+        self.assertLess(step.index("source_access_open\n"), step.index("git ls-remote"))
+        self.assertLess(step.index("refs/remotes/source/main\" 2>/dev/null"), step.index("source_access_close\n"))
+        self.assertLess(step.index("source_access_close\n"), step.index(check))
 
 
 class PlatformVerifierContract(unittest.TestCase):
@@ -1838,8 +1841,8 @@ def owner_move_errors(texts: dict[str, str]) -> list[str]:
         settings = [line.strip() for line in code if line.strip().startswith("SOURCE_REPO:")]
         if settings != [f"SOURCE_REPO: {SOURCE_REPO}"]:
             errors.append(f"{name}: SOURCE_REPO must be set exactly once to {SOURCE_REPO}")
-        urls = re.findall(r"git@github\.com:[^\s\"']+", text)
-        if not urls or any(url != "git@github.com:$SOURCE_REPO.git" for url in urls):
+        urls = re.findall(r"(?:git@github\.com:|https://github\.com/)[^\s\"']+\.git\b", text)
+        if not urls or any(url != "https://github.com/$SOURCE_REPO.git" for url in urls):
             errors.append(f"{name}: private source must be addressed only via $SOURCE_REPO")
     return errors
 
@@ -1862,7 +1865,9 @@ class OrgMoveWorkflowContract(unittest.TestCase):
         mutations = {
             "old source owner": ("build.yml", build.replace(f"SOURCE_REPO: {SOURCE_REPO}", "SOURCE_REPO: subunit-ai/echo-tauri")),
             "hardcoded source URL": ("build.yml", build.replace(
-                '"git@github.com:$SOURCE_REPO.git" .', '"git@github.com:Subunit-UG/echo-app.git" .', 1)),
+                '"https://github.com/$SOURCE_REPO.git" .', '"https://github.com/Subunit-UG/echo-app.git" .', 1)),
+            "SSH source URL": ("build.yml", build.replace(
+                '"https://github.com/$SOURCE_REPO.git" .', '"git@github.com:$SOURCE_REPO.git" .', 1)),
             "second SOURCE_REPO": ("promote-stable.yml", self.texts["promote-stable.yml"].replace(
                 "concurrency:", "  SOURCE_REPO: Subunit-UG/echo-tauri\nconcurrency:", 1)),
             "retired owner in a step": ("auto-freigabe.yml", self.texts["auto-freigabe.yml"] + "\n      - run: gh api repos/subunit-ai/echo-releases\n"),
