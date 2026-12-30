@@ -170,6 +170,8 @@ def access_errors(texts: dict[str, str]) -> list[str]:
                 if not match or job.count(HANDOVER) != 1 or job.count(".outputs.sealed") != 1 or USE not in job:
                     errors.append(f"{where}: sealed token only in the checkout step and in source-use-echo-app")
                     continue
+                if "SOURCE_READ_TOKEN" in job:
+                    errors.append(f"{where}: an unsealed token next to private code")
                 wanted = [match.group(1)] if match.group(1) else re.findall(r"(?m)^            access: (\w+)$", job)
                 needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)", job).group(1).split(", ")
                 if len(set(wanted)) != len(wanted) or not set(wanted) <= set(needs) or any(CALL not in parts.get(item, "") for item in wanted):
@@ -203,6 +205,7 @@ class AccessContract(unittest.TestCase):
             "packages next to the app key": ("build.yml", "      - id: pick\n", "      - run: npm ci\n      - id: pick\n"),
             "checkout outside its environment": ("promote-stable.yml", USE, ""),
             "read access left open": ("build.yml", "          source_access_close\n          [ \"$(git rev-parse HEAD)\"", "          [ \"$(git rev-parse HEAD)\""),
+            "unsealed token next to private code": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          SOURCE_READ_TOKEN: x\n          SOURCE_SEALED_TOKEN: "),
             "fork trigger": ("pr-check.yml", "\non:\n", "\non:\n  pull_request:\n"),
             "deploy key returns": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          DEPLOY_KEY: x\n          SOURCE_SEALED_TOKEN: "),
         }
