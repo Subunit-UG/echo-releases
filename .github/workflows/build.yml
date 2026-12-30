@@ -3,7 +3,7 @@ name: build
 # Baut + signiert Echo für alle Plattformen und published das Release HIER (public
 # echo-releases) — der Quellcode liegt PRIVAT in Subunit-UG/echo-app (bis 30.10.2026
 # subunit-ai/echo-tauri, gleiche Repo-ID 1250598832) und wird per
-# read-only Deploy-Key (Secret ECHO_TAURI_DEPLOY_KEY) ausgecheckt. Weil der
+# kurzlebigem Lesezugang einer App (source-access.yml) ausgecheckt. Weil der
 # Build in einem PUBLIC Repo läuft, sind die Runner-Minuten GRATIS (auch macOS +
 # windows-11-arm) → KEIN Billing. Genau darum liegt der Build hier statt im privaten
 # echo-tauri: dort würden private-Repo-Minuten anfallen. [[repo-public-only-for-ci]]
@@ -62,8 +62,12 @@ jobs:
   # manuelles draft_rc ausschließlich vX.Y.Z-rc.N. Keine Branches oder Shell-
   # Metazeichen. should_build=false
   # überspringt die Build-/Publish-Jobs (Poller ohne neue Version = No-op).
+  # This job issues its own token: it reads tags and commit history only and never runs private code.
   prepare:
     runs-on: ubuntu-24.04
+    environment:
+      name: source-read
+      deployment: false
     outputs:
       ref: ${{ steps.pick.outputs.ref }}
       source_commit: ${{ steps.source.outputs.commit }}
@@ -75,6 +79,15 @@ jobs:
       should_build: ${{ steps.pick.outputs.should_build }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Issue a read token for the source only
+        id: access
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2, immutable
+        with:
+          app-id: ${{ vars.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+          owner: Subunit-UG
+          repositories: echo-app
+          permission-contents: read
       - id: pick
         env:
           EV: ${{ github.event_name }}
@@ -84,21 +97,21 @@ jobs:
           INPUT_REF: ${{ github.event.inputs.source_ref }}
           INPUT_TAG: ${{ github.event.inputs.release_tag }}
           INPUT_MODE: ${{ github.event.inputs.release_mode }}
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_READ_TOKEN: ${{ steps.access.outputs.token }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           THIS_REPO: ${{ github.repository }}
         run: |
           set -eu
           if [ "$EV" = "schedule" ]; then
             # Neuesten Versions-Tag aus dem privaten echo-tauri holen — via git ls-remote
-            # mit dem read-only Deploy-Key (kein PAT nötig; SSH-Git-Zugriff genügt).
-            mkdir -p ~/.ssh && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci && chmod 600 ~/.ssh/echo_ci
-            export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o StrictHostKeyChecking=accept-new"
-            ref=$(git ls-remote --tags --refs "git@github.com:$SOURCE_REPO.git" 'v*' 2>/dev/null \
+            # mit dem kurzlebigen Lesezugang dieses Jobs.
+            source scripts/source-access.sh
+            source_access_open
+            ref=$(git ls-remote --tags --refs "https://github.com/$SOURCE_REPO.git" 'v*' 2>/dev/null \
                     | awk -F/ '{print $NF}' \
                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
                     | sort -V | tail -1 || true)
-            rm -f ~/.ssh/echo_ci
+            source_access_close
             if [ -z "$ref" ]; then
               echo "keine Versions-Tags gefunden"; echo "should_build=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
@@ -138,19 +151,16 @@ jobs:
         name: Pin the exact private source commit
         if: steps.pick.outputs.should_build == 'true'
         env:
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_READ_TOKEN: ${{ steps.access.outputs.token }}
           REF: ${{ steps.pick.outputs.ref }}
         run: |
           set -euo pipefail
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
-          chmod 600 ~/.ssh/echo_ci
-          trap 'rm -f ~/.ssh/echo_ci' EXIT
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o StrictHostKeyChecking=accept-new"
+          source scripts/source-access.sh
+          source_access_open
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
             commit="$REF"
           else
-            refs=$(git ls-remote "git@github.com:$SOURCE_REPO.git" \
+            refs=$(git ls-remote "https://github.com/$SOURCE_REPO.git" \
               "refs/tags/$REF" "refs/tags/$REF^{}" 2>/dev/null) \
               || { echo "::error::private source resolution failed"; exit 1; }
             direct=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$REF" '$2 == ref { print $1 }')
@@ -162,9 +172,10 @@ jobs:
           # Every release must be part of the source main line (commits only, no files).
           source_git=$(mktemp -d)
           git -C "$source_git" init -q
-          git -C "$source_git" fetch -q --filter=tree:0 "git@github.com:$SOURCE_REPO.git" \
+          git -C "$source_git" fetch -q --filter=tree:0 "https://github.com/$SOURCE_REPO.git" \
             "+refs/heads/main:refs/remotes/source/main" 2>/dev/null \
             || { echo "::error::source main line could not be fetched"; exit 1; }
+          source_access_close
           bash scripts/require-source-on-main.sh "$source_git" "$commit" refs/remotes/source/main
           rm -rf "$source_git"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -312,12 +323,41 @@ jobs:
           fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
+  # One token per platform: every checkout revokes its own before private code runs.
+  access_linux:
+    needs: [prepare, reserve]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
+  access_windows:
+    needs: [prepare, reserve]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
+  access_windows_arm:
+    needs: [prepare, reserve]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
+  access_macos:
+    needs: [prepare, reserve]
+    if: needs.prepare.outputs.should_build == 'true'
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
   # Compiles the private source. Its install scripts, build scripts and
   # dependencies run here, so this job holds no signing key, no protected
   # environment, no OIDC access and only a read token. It hands the unsigned
   # files to the sign job, encrypted and bound by their SHA-256.
   build:
-    needs: [prepare, reserve]
+    needs: [prepare, reserve, access_linux, access_windows, access_windows_arm, access_macos]
     if: needs.prepare.outputs.should_build == 'true'
     permissions:
       contents: read
@@ -332,44 +372,53 @@ jobs:
         include:
           - platform: ubuntu-24.04
             args: "--features local-whisper-gpu"
+            access: access_linux
           - platform: windows-latest
             args: "--features local-whisper-gpu"
+            access: access_windows
           - platform: windows-11-arm
             args: "--features local-whisper"
+            access: access_windows_arm
           - platform: macos-15
             args: "--target aarch64-apple-darwin --features local-whisper"
+            access: access_macos
 
     runs-on: ${{ matrix.platform }}
+    environment:
+      name: source-use-echo-app
+      deployment: false
     steps:
-      # Privaten Quellcode (echo-tauri@ref) auschecken — MANUELLER git clone per
-      # read-only Deploy-Key, NICHT actions/checkout mit ssh-key: dessen SSH-Handling
-      # bricht auf windows-11-arm (Permission denied publickey). Der manuelle Weg
-      # nutzt auf allen Plattformen git-bashs OpenSSH einheitlich. Kein PAT nötig →
-      # der Nutzer muss nichts anlegen. Schlüssel wird nach dem Clone sofort gelöscht
-      # und liegt nicht in der git-config (kein Zugriff für npm/cargo).
-      - name: Checkout private source (deploy key)
+      # Privaten Quellcode auschecken: ein Git-Aufruf auf allen Plattformen, mit einem Token nur für diese Quelle.
+      # Es wird widerrufen, bevor npm oder cargo laufen, und steht nie in der Git-Konfiguration.
+      - name: Check out public access tools
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: _source-access
+          persist-credentials: false
+      - name: Keep the access tools outside the private checkout
+        shell: bash
+        run: mv _source-access "$RUNNER_TEMP/source-access"
+      - name: Checkout private source
         shell: bash
         env:
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs[matrix.access].outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
           REF: ${{ needs.prepare.outputs.ref }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -eu
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
-          chmod 600 ~/.ssh/echo_ci
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o StrictHostKeyChecking=accept-new"
+          source "$RUNNER_TEMP/source-access/scripts/source-access.sh"
+          source_access_open
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
             git init . >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-            git remote add origin "git@github.com:$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+            git remote add origin "https://github.com/$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
             git fetch --depth 1 origin "$SOURCE_COMMIT" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
             git checkout --detach FETCH_HEAD >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           else
-            git clone --depth 1 --branch "$REF" "git@github.com:$SOURCE_REPO.git" . >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+            git clone --depth 1 --branch "$REF" "https://github.com/$SOURCE_REPO.git" . >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           fi
-          git config --unset-all core.sshCommand 2>/dev/null || true
-          rm -f ~/.ssh/echo_ci
+          source_access_close
           [ "$(git rev-parse HEAD)" = "$SOURCE_COMMIT" ] \
             || { echo "::error::source tag moved after prepare"; exit 1; }
 
@@ -1148,10 +1197,20 @@ jobs:
         shell: bash
         run: rm -f -- "$RUNNER_TEMP/notarization-key.p8"
 
-  verify_updater_trust:
+  access_verify:
     needs: [prepare, reserve, sign]
     if: needs.prepare.outputs.should_build == 'true'
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
+  verify_updater_trust:
+    needs: [prepare, reserve, sign, access_verify]
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
+    environment:
+      name: source-use-echo-app
+      deployment: false
     # GitHub exposes unpublished draft releases only to push-capable tokens.
     # The verifier remains read-only; the workflow contract forbids mutations.
     permissions:
@@ -1169,25 +1228,24 @@ jobs:
           sudo apt-get install -y minisign
       - name: Checkout the exact source commit that was built
         env:
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs.access_verify.outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
           REF: ${{ needs.prepare.outputs.ref }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
-          chmod 600 ~/.ssh/echo_ci
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o StrictHostKeyChecking=accept-new"
+          source scripts/source-access.sh
+          source_access_open
           if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
             git init _source >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-            git -C _source remote add origin "git@github.com:$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+            git -C _source remote add origin "https://github.com/$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
             git -C _source fetch --depth 1 origin "$SOURCE_COMMIT" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
             git -C _source checkout --detach FETCH_HEAD >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           else
-            git clone --depth 1 --branch "$REF" "git@github.com:$SOURCE_REPO.git" _source >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+            git clone --depth 1 --branch "$REF" "https://github.com/$SOURCE_REPO.git" _source >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           fi
-          rm -f ~/.ssh/echo_ci
+          source_access_close
           [ "$(git -C _source rev-parse HEAD)" = "$SOURCE_COMMIT" ] \
             || { echo "::error::source tag moved after prepare"; exit 1; }
           expected="${TAG#v}"

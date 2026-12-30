@@ -563,13 +563,15 @@ class StageWorkflow(unittest.TestCase):
         self.assertIn("needs.publish.result == 'success'", attest)
 
     def test_stable_stage_waits_for_the_release_environment(self):
-        job = self.TEXT.split('\n  stable_approval:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        job, access = self.TEXT.split('\n  stable_approval:\n', 1)[1].split('\n  publish:\n', 1)[0].split('\n  access_publish:\n', 1)
         self.assertIn("    if: inputs.stage == 'stable'\n", job)
         self.assertIn('    environment: release-signing\n', job)
         self.assertIn('    permissions: {}\n', job)
         self.assertNotRegex(job, r'secrets\.|GH_TOKEN|uses:')
         publish = self.TEXT.split('\n  publish:\n', 1)[1].split('\n  attest:\n', 1)[0]
-        self.assertIn(', stable_approval]', publish)
+        self.assertIn(', stable_approval, access_publish]', publish)
+        self.assertIn(', stable_approval]', access)
+        self.assertIn("(inputs.stage == 'prerelease' || needs.stable_approval.result == 'success')", access)
         self.assertIn("(inputs.stage == 'prerelease' || needs.stable_approval.result == 'success')", publish)
 
     def test_native_trust_reads_the_release_in_its_stage_state(self):

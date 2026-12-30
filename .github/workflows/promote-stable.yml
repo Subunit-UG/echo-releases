@@ -36,8 +36,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  access_proof:
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
   proof:
+    needs: access_proof
     runs-on: ubuntu-24.04
+    environment:
+      name: source-use-echo-app
+      deployment: false
     permissions:
       contents: write
     outputs:
@@ -64,21 +73,20 @@ jobs:
           bash scripts/release_policy.sh workflow_dispatch "$SOURCE_COMMIT" "$TAG" draft_stable >> "$GITHUB_OUTPUT"
       - name: Checkout exact private source and assert version
         env:
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs.access_proof.outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           bash scripts/release_policy.sh workflow_dispatch "$SOURCE_COMMIT" "$TAG" draft_stable
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
-          chmod 600 ~/.ssh/echo_ci
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          source scripts/source-access.sh
+          source_access_open
           git init _source >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          git -C _source remote add origin "git@github.com:$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+          git -C _source remote add origin "https://github.com/$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C _source fetch --depth 1 origin "$SOURCE_COMMIT" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C _source checkout --detach FETCH_HEAD >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          rm -f ~/.ssh/echo_ci
+          source_access_close
           [ "$(git -C _source rev-parse HEAD)" = "$SOURCE_COMMIT" ]
           bash scripts/run-confidential.sh python3 - "$TAG" <<'PYTHON'
           import json, pathlib, sys, tomllib
@@ -215,12 +223,24 @@ jobs:
       - name: Record the approval for the stable stage
         run: echo "stable stage approved"
 
-  publish:
+  access_publish:
     needs: [proof, verify_macos_platform_trust, verify_windows_platform_trust, stable_approval]
     if: >-
       always() && needs.proof.result == 'success' &&
       (inputs.stage == 'prerelease' || needs.stable_approval.result == 'success')
+    uses: ./.github/workflows/source-access.yml
+    secrets:
+      CI_READ_APP_PRIVATE_KEY: ${{ secrets.CI_READ_APP_PRIVATE_KEY }}
+
+  publish:
+    needs: [proof, verify_macos_platform_trust, verify_windows_platform_trust, stable_approval, access_publish]
+    if: >-
+      always() && needs.proof.result == 'success' &&
+      (inputs.stage == 'prerelease' || needs.stable_approval.result == 'success')
     runs-on: ubuntu-24.04
+    environment:
+      name: source-use-echo-app
+      deployment: false
     permissions:
       contents: write
     steps:
@@ -255,21 +275,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y minisign
       - name: Checkout exact private source and assert version
         env:
-          DEPLOY_KEY: ${{ secrets.ECHO_TAURI_DEPLOY_KEY }}
+          SOURCE_SEALED_TOKEN: ${{ needs.access_publish.outputs.sealed }}
+          SOURCE_HANDOVER_KEY: ${{ secrets.SOURCE_HANDOVER_PRIVATE_KEY }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           bash scripts/release_policy.sh workflow_dispatch "$SOURCE_COMMIT" "$TAG" draft_stable
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/echo_ci
-          chmod 600 ~/.ssh/echo_ci
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/echo_ci -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          source scripts/source-access.sh
+          source_access_open
           git init _source >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          git -C _source remote add origin "git@github.com:$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
+          git -C _source remote add origin "https://github.com/$SOURCE_REPO.git" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C _source fetch --depth 1 origin "$SOURCE_COMMIT" >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
           git -C _source checkout --detach FETCH_HEAD >/dev/null 2>&1 || { echo "::error::private source checkout failed"; exit 1; }
-          rm -f ~/.ssh/echo_ci
+          source_access_close
           [ "$(git -C _source rev-parse HEAD)" = "$SOURCE_COMMIT" ]
           bash scripts/run-confidential.sh python3 - "$TAG" <<'PYTHON'
           import json, pathlib, sys, tomllib
