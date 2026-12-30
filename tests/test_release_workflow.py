@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -1304,6 +1305,37 @@ class SourceOnMainContract(unittest.TestCase):
         self.assertLess(step.index("source_access_open\n"), step.index("git ls-remote"))
         self.assertLess(step.index("refs/remotes/source/main\" 2>/dev/null"), step.index("source_access_close\n"))
         self.assertLess(step.index("source_access_close\n"), step.index(check))
+
+
+class VersionLookup(unittest.TestCase):
+    def look_up(self, git: str) -> tuple[int, str, str]:
+        """Run the real scheduled branch of the pick step with a fake git and a gh that knows v0.6.9 as published."""
+        step = WORKFLOW.split("      - id: pick\n", 1)[1].split("        run: |\n", 1)[1].split("\n      - id: policy\n", 1)[0]
+        with tempfile.TemporaryDirectory() as raw:
+            root = pathlib.Path(raw)
+            (root / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts/source-access.sh", root / "scripts")
+            (root / "bin").mkdir()
+            for name, body in (("git", git), ("gh", 'case "$3 $*" in "v0.6.9 "*isDraft*) echo false;; *) exit 1;; esac')):
+                (root / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                (root / "bin" / name).chmod(0o755)
+            (root / "out").touch()
+            result = subprocess.run(["bash", "-c", textwrap.dedent(step)], cwd=root, check=False, capture_output=True, text=True, env={
+                "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "EV": "schedule", "SOURCE_REPO": "example/source", "THIS_REPO": "example/releases",
+                "SOURCE_READ_TOKEN": "ghs_" + "a" * 36, "GITHUB_OUTPUT": str(root / "out")})
+            return result.returncode, result.stdout, (root / "out").read_text()
+
+    def test_failed_or_empty_lookup_is_an_error(self) -> None:
+        for name, git in (("failed", "exit 128"), ("empty", "exit 0"), ("candidates only", "echo 'x refs/tags/v1.0.0-rc.3'")):
+            with self.subTest(name=name):
+                code, out, written = self.look_up(git)
+                self.assertEqual((code, written), (1, ""), out)
+                self.assertIn("::error title=Version lookup failed::", out)
+
+    def test_published_version_is_left_alone_and_a_new_one_is_built(self) -> None:
+        self.assertEqual(self.look_up("echo 'x refs/tags/v0.6.9'")[::2], (0, "should_build=false\n"))
+        code, _, written = self.look_up("printf 'x refs/tags/v0.6.9\\nx refs/tags/v0.6.10\\nx refs/tags/v1.0.0-rc.3\\n'")
+        self.assertEqual((code, written), (0, "ref=v0.6.10\ntag=v0.6.10\nmode=stable\nshould_build=true\n"))
 
 
 class PlatformVerifierContract(unittest.TestCase):
