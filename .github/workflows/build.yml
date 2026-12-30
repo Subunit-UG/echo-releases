@@ -107,13 +107,14 @@ jobs:
             # mit dem kurzlebigen Lesezugang dieses Jobs.
             source scripts/source-access.sh
             source_access_open
-            ref=$(git ls-remote --tags --refs "https://github.com/$SOURCE_REPO.git" 'v*' 2>/dev/null \
-                    | awk -F/ '{print $NF}' \
-                    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
-                    | sort -V | tail -1 || true)
+            # Ein gescheiterter Abruf ist nie „nichts Neues“: Der Lauf wird rot.
+            if ! tags=$(git ls-remote --tags --refs "https://github.com/$SOURCE_REPO.git" 'v*' 2>/dev/null); then
+              echo "::error title=Version lookup failed::the version tags of the source could not be read."; exit 1
+            fi
             source_access_close
+            ref=$(printf '%s\n' "$tags" | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
             if [ -z "$ref" ]; then
-              echo "keine Versions-Tags gefunden"; echo "should_build=false" >> "$GITHUB_OUTPUT"; exit 0
+              echo "::error title=Version lookup failed::the source returned no stable version tag."; exit 1
             fi
             # Schon als NICHT-Draft-Release hier vorhanden? Dann nichts zu tun.
             if [ "$(gh release view "$ref" -R "$THIS_REPO" --json isDraft --jq '.isDraft' 2>/dev/null || echo missing)" = "false" ]; then
