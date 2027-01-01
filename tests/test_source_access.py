@@ -203,6 +203,10 @@ def access_errors(texts: dict[str, str]) -> list[str]:
                 if re.search(r"(?m)^    (?:steps|runs-on|environment|env|with):", job) or job.count("secrets.") != 1:
                     errors.append(f"{where}: an access job only calls source-access.yml")
                 continue
+            if "source_access_open" in job or APP in job:
+                for step in re.split(r"(?m)^      - ", job):
+                    if "actions/checkout@" in step and not re.search(r"(?m)^          persist-credentials: false$", step):
+                        errors.append(f"{where}: checkout keeps its credentials in a job that reads the source")
             if APP in job or "source-read" in job or "create-github-app-token" in job:
                 holders.add((file, name))
                 if job.count(ISSUE) != 1 or job.count(APP) != 1 or job.count("create-github-app-token") != 1 or READ not in job:
@@ -252,6 +256,7 @@ class AccessContract(unittest.TestCase):
             "read access left open": ("build.yml", "          source_access_close\n          [ \"$(git rev-parse HEAD)\"", "          [ \"$(git rev-parse HEAD)\""),
             "unsealed token next to private code": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          SOURCE_READ_TOKEN: x\n          SOURCE_SEALED_TOKEN: "),
             "fork trigger": ("pr-check.yml", "\non:\n", "\non:\n  pull_request:\n"),
+            "checkout keeps its credentials": ("promote-stable.yml", "        with:\n          persist-credentials: false\n      - name: Install Minisign\n", "      - name: Install Minisign\n"),
             "deploy key returns": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          DEPLOY_KEY: x\n          SOURCE_SEALED_TOKEN: "),
         }
         for label, (file, before, after) in cases.items():
