@@ -56,6 +56,8 @@ jobs:
       release_prerelease: ${{ steps.policy.outputs.release_prerelease }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
       - name: Install Minisign
         run: sudo apt-get update && sudo apt-get install -y minisign
       - id: policy
@@ -245,6 +247,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
       - name: Require native macOS gate always and Windows gate for v1+, compare exact held hashes
         env:
           REQUIRED: ${{ needs.proof.outputs.requires_platform_trust }}

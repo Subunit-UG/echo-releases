@@ -6,12 +6,14 @@ environment of later commands; it is revoked before private code runs; the app k
 from __future__ import annotations
 
 import base64
+import http.server
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -74,8 +76,8 @@ class Shell(unittest.TestCase):
     def test_sealed_token_reaches_git_only_and_is_revoked_before_anything_else(self) -> None:
         seen = self.checkout()
         self.assertEqual((seen["status"], seen["out"]), (0, "DONE\n"))
-        self.assertIn("GIT_CONFIG_VALUE_0=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode() + "\n", seen["git"])
-        for line in ("GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_KEY_1=credential.helper", "GIT_CONFIG_VALUE_1=", "GIT_CONFIG_VALUE_2=false", "GIT_TERMINAL_PROMPT=0"):
+        self.assertIn("GIT_CONFIG_VALUE_1=AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode() + "\n", seen["git"])
+        for line in ("GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_VALUE_0=", "GIT_CONFIG_KEY_2=credential.helper", "GIT_CONFIG_VALUE_2=", "GIT_CONFIG_VALUE_3=false", "GIT_TERMINAL_PROMPT=0"):
             self.assertIn(line, seen["git"].splitlines())
         self.assertNotRegex(seen["git"], r"(?m)^SOURCE_(SEALED|READ|HANDOVER)")
         self.assertEqual(seen["stdin"], f'header = "Authorization: Bearer {TOKEN}"\n')
@@ -106,6 +108,49 @@ class Shell(unittest.TestCase):
     def test_issuing_job_keeps_its_token_for_the_next_step(self) -> None:
         seen = self.run_shell("source scripts/source-access.sh\nsource_access_open\ngit ls-remote x\nsource_access_close\necho DONE\n", {"SOURCE_READ_TOKEN": TOKEN})
         self.assertEqual((seen["status"], seen["out"], seen["calls"]), (0, "DONE\n", "git ls-remote x\n"))
+
+    def authorization_headers(self, script: str, left_by_checkout: bool) -> list[str]:
+        """Real Git against a local server: which Authorization headers does one request carry?"""
+        seen: list[list[str]] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append(self.headers.get_all("Authorization") or [])
+                self.send_error(404)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        try:
+            with tempfile.TemporaryDirectory(prefix="source-access-git-") as name:
+                root = pathlib.Path(name)
+                self.assertIn("http.https://github.com/.extraheader", script)
+                (root / "source-access.sh").write_text(script.replace("https://github.com/", url), encoding="utf-8")
+                env = {"PATH": os.environ["PATH"], "HOME": name, "GIT_CONFIG_NOSYSTEM": "1", "no_proxy": "127.0.0.1"}
+                subprocess.run(["git", "init", "-q", "repo"], cwd=root, env=env, check=True)
+                if left_by_checkout:
+                    subprocess.run(["git", "config", "--local", f"http.{url}.extraheader", "AUTHORIZATION: basic left"], cwd=root / "repo", env=env, check=True)
+                subprocess.run(["bash", "-c", f"source ../source-access.sh\nsource_access_open\ngit ls-remote {url}x.git\nsource_access_close"],
+                               cwd=root / "repo", env={**env, "SOURCE_READ_TOKEN": TOKEN}, capture_output=True, check=True)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertTrue(seen, "Git sent no request")
+        return seen[0]
+
+    def test_a_header_left_by_checkout_is_replaced_not_joined(self) -> None:
+        script = (ROOT / "scripts/source-access.sh").read_text(encoding="utf-8")
+        own = "basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
+        for left in (True, False):
+            with self.subTest(left_by_checkout=left):
+                self.assertEqual(self.authorization_headers(script, left), [own])
+        # Counter-check: without the empty first value Git sends both headers.
+        joined = script.replace("GIT_CONFIG_VALUE_0=''", "GIT_CONFIG_VALUE_0='X-Unused: 1'")
+        self.assertNotEqual(joined, script)
+        self.assertEqual(self.authorization_headers(joined, True), ["basic left", own])
 
     def test_probe_needs_a_readable_source_and_an_exact_scope(self) -> None:
         good = '{"total_count":1,"repositories":[{"name":"echo-app"}]}'
@@ -158,6 +203,10 @@ def access_errors(texts: dict[str, str]) -> list[str]:
                 if re.search(r"(?m)^    (?:steps|runs-on|environment|env|with):", job) or job.count("secrets.") != 1:
                     errors.append(f"{where}: an access job only calls source-access.yml")
                 continue
+            if "source_access_open" in job or APP in job:
+                for step in re.split(r"(?m)^      - ", job):
+                    if "actions/checkout@" in step and not re.search(r"(?m)^          persist-credentials: false$", step):
+                        errors.append(f"{where}: checkout keeps its credentials in a job that reads the source")
             if APP in job or "source-read" in job or "create-github-app-token" in job:
                 holders.add((file, name))
                 if job.count(ISSUE) != 1 or job.count(APP) != 1 or job.count("create-github-app-token") != 1 or READ not in job:
@@ -207,6 +256,7 @@ class AccessContract(unittest.TestCase):
             "read access left open": ("build.yml", "          source_access_close\n          [ \"$(git rev-parse HEAD)\"", "          [ \"$(git rev-parse HEAD)\""),
             "unsealed token next to private code": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          SOURCE_READ_TOKEN: x\n          SOURCE_SEALED_TOKEN: "),
             "fork trigger": ("pr-check.yml", "\non:\n", "\non:\n  pull_request:\n"),
+            "checkout keeps its credentials": ("promote-stable.yml", "        with:\n          persist-credentials: false\n      - name: Install Minisign\n", "      - name: Install Minisign\n"),
             "deploy key returns": ("pr-check.yml", "          SOURCE_SEALED_TOKEN: ", "          DEPLOY_KEY: x\n          SOURCE_SEALED_TOKEN: "),
         }
         for label, (file, before, after) in cases.items():
