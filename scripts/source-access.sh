@@ -20,6 +20,7 @@ source_access_revoke() {
 
 source_access_forget() {
   unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2
+  unset GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3
   unset GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT
 }
 
@@ -49,12 +50,15 @@ source_access_open() {
     exit 65
   fi
   # Only this shell and its children see the header; no global or system Git configuration, no credential helper, no prompt.
-  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=3
-  export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-  GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$source_access_token" | base64 | tr -d '\r\n')"
-  export GIT_CONFIG_VALUE_0
-  export GIT_CONFIG_KEY_1=credential.helper GIT_CONFIG_VALUE_1=''
-  export GIT_CONFIG_KEY_2=http.followRedirects GIT_CONFIG_VALUE_2=false
+  # extraheader is a list: the empty first value drops a header that actions/checkout left in .git/config. Two Authorization
+  # headers in one request are refused.
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=4
+  export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0=''
+  export GIT_CONFIG_KEY_1=http.https://github.com/.extraheader
+  GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$source_access_token" | base64 | tr -d '\r\n')"
+  export GIT_CONFIG_VALUE_1
+  export GIT_CONFIG_KEY_2=credential.helper GIT_CONFIG_VALUE_2=''
+  export GIT_CONFIG_KEY_3=http.followRedirects GIT_CONFIG_VALUE_3=false
 }
 
 source_access_close() {
