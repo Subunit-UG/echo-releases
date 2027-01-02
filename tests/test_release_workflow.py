@@ -180,6 +180,24 @@ class ReleaseWorkflowContract(unittest.TestCase):
         self.assertRegex(sign, r"\n    environment: release-signing\n")
         self.assertIn("`release-signing`", SIGNING_DOC)
 
+    def test_windows_app_must_link_its_cpp_runtime_statically(self) -> None:
+        build = workflow_job_block("build")
+        name = "      - name: Windows app brings its C++ runtime\n"
+        self.assertEqual(build.count(name), 1)
+        step = build.split(name, 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("if: runner.os == 'Windows'\n", step)  # x64 and ARM64
+        self.assertNotIn("continue-on-error", step)
+        self.assertLess(build.index(name), build.index("- name: Seal the unsigned files for the signing job"))
+        pattern = re.search(r"-match '(\^\([^']+)' \}\)", step)
+        self.assertIsNotNone(pattern)
+        for dll in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "concrt140.dll", "vcomp140.dll"):
+            self.assertRegex(dll, pattern[1])
+        for dll in ("kernel32.dll", "ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll", "msvcp_win.dll"):
+            with self.subTest(dll=dll):
+                self.assertNotRegex(dll, pattern[1])
+        self.assertIn("$foreign.Count -ne 0) { throw", step)
+        self.assertIn("-notcontains 'kernel32.dll') { throw", step)
+
     def test_public_build_never_caches_private_compiler_outputs(self) -> None:
         for name, workflow in (("build.yml", WORKFLOW), ("pr-check.yml", PR_CHECK_WORKFLOW)):
             with self.subTest(workflow=name):
