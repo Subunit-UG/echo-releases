@@ -719,6 +719,21 @@ jobs:
           if ($sdot -eq 0 -or $fp16 -eq 0) { throw "Windows ARM app lacks ggml's ARM kernels" }
           if ($sve -ne 0) { throw "Windows ARM app contains SVE/SME instructions" }
 
+      # The installer carries the app alone, so the app must link its Visual C++
+      # runtime statically. Fails when echo.exe imports one of those DLLs.
+      - name: Windows app brings its C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = 'src-tauri\target\release\echo.exe'
+          if (-not (Test-Path $exe)) { throw "echo.exe missing" }
+          $dlls = @(& dumpbin /nologo /dependents $exe | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim().ToLowerInvariant() })
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed" }
+          if ($dlls -notcontains 'kernel32.dll') { throw "import list not recognised" }
+          $foreign = @($dlls | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vcomp|msvcr)\d' })
+          "imported DLLs: $($dlls.Count), Visual C++ runtime: $($foreign.Count)"
+          if ($foreign.Count -ne 0) { throw "echo.exe imports Visual C++ runtime DLLs: $($foreign -join ', ')" }
+
       # After the build, so that this Python never changes the build environment.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
